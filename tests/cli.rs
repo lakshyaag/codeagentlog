@@ -489,3 +489,73 @@ fn setup_writes_only_with_approval() {
     assert!(!claude.exists() && !shared.exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn export_claude_atif_with_subagent() {
+    let out = run(&["export", "claude:11111111"]);
+    golden("export_claude", &out);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["schema_version"], "ATIF-v1.8");
+    assert_eq!(v["agent"]["name"], "claude-code");
+    let steps = v["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["source"], "user");
+    assert_eq!(steps[1]["tool_calls"][0]["tool_call_id"], "toolu_1");
+    assert_eq!(steps[1]["observation"]["results"][0]["source_call_id"], "toolu_1");
+    assert_eq!(steps[1]["tool_calls"][1]["arguments"]["description"], "Inspect datasets");
+    assert_eq!(
+        steps[1]["observation"]["results"][1]["subagent_trajectory_ref"][0]["trajectory_id"],
+        "claude:11111111-2222-4333-8444-555555555555/abc123"
+    );
+    let sub = &v["subagent_trajectories"][0];
+    assert_eq!(sub["trajectory_id"], "claude:11111111-2222-4333-8444-555555555555/abc123");
+    assert_eq!(sub["steps"][1]["message"], "Datasets look fine: walrus-free.");
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(step["step_id"], i + 1, "step ids are sequential from 1");
+    }
+}
+
+#[test]
+fn export_pi_follows_branch_and_marks_deterministic_steps() {
+    let out = run(&["export", "pi:0199aaaa"]);
+    assert!(!out.contains("walruses"), "off-branch record is not exported by default");
+    assert!(out.contains("secret plan about zebras"), "thinking becomes reasoning_content");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let steps = v["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["tool_calls"][0]["tool_call_id"], "call_1");
+    assert_eq!(steps[1]["observation"]["results"][0]["source_call_id"], "call_1");
+    let bash = steps.iter().find(|s| s["extra"]["codeagentlog"]["kind"] == "bash_execution").unwrap();
+    assert_eq!(bash["llm_call_count"], 0);
+    assert!(bash.get("model_name").is_none() && bash.get("reasoning_content").is_none());
+    assert_eq!(bash["observation"]["results"][0]["content"], "clean");
+    assert_eq!(v["extra"]["codeagentlog"]["branch"], "e9");
+
+    let all = run(&["export", "pi:0199aaaa", "--all-branches"]);
+    assert!(all.contains("walruses"));
+    let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+    assert!(all["extra"]["codeagentlog"].get("branch").is_none());
+}
+
+#[test]
+fn export_atif_to_file_and_without_subagents() {
+    let dir = std::env::temp_dir().join(format!("codeagentlog-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("nested/trajectory.json");
+    let out = run(&["export", "claude:11111111", "--no-subagents", "-o", path.to_str().unwrap()]);
+    assert!(out.starts_with("wrote "), "{out}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(v.get("subagent_trajectories").is_none());
+    assert!(!text.contains("subagent_trajectory_ref"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_cursor_embeds_child_sessions() {
+    let out = run(&["export", "cursor:0199dddd"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["subagent_trajectories"][0]["trajectory_id"],
+        "cursor:0199dddd-0000-7000-8000-000000000001/0199dddd-0000-7000-8000-000000000002"
+    );
+    assert!(out.contains("subagent_trajectory_ref"));
+}

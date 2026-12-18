@@ -209,7 +209,12 @@ impl Parser {
                     let inner = b.get("content").unwrap_or(&Value::Null);
                     let name = str_field(b, "tool_use_id").and_then(|id| self.tool_names.get(id)).cloned();
                     let ok = b.get("is_error").and_then(Value::as_bool).map(|e| !e);
-                    out.push(Block::ToolResult { name, ok, text: content_text(inner) });
+                    out.push(Block::ToolResult {
+                        id: str_field(b, "tool_use_id").map(String::from),
+                        name,
+                        ok,
+                        text: content_text(inner),
+                    });
                     out.extend(inner.as_array().into_iter().flatten().filter_map(image));
                 }
                 "image" => out.extend(image(b)),

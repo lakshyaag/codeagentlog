@@ -128,14 +128,15 @@ fn push_bubble(s: &mut Session, b: &Value) {
             }
             let tool = b.get("toolFormerData").filter(|t| t.is_object());
             let name = tool.and_then(|t| str_field(t, "name")).map(String::from);
+            let call_id = tool.and_then(|t| str_field(t, "toolCallId")).map(String::from);
             if let Some(t) = tool {
                 let args = ["params", "rawArgs"]
                     .iter()
                     .find_map(|k| t.get(*k).filter(|v| !v.is_null() && v.as_str() != Some("")))
                     .map(embedded_json)
                     .unwrap_or(Value::Null);
-                let id = str_field(t, "toolCallId").map(String::from);
-                blocks.push(Block::ToolCall { id, name: name.clone().unwrap_or_else(|| "?".into()), args });
+                let id = call_id.clone();
+                blocks.push(Block::ToolCall { id: id.clone(), name: name.clone().unwrap_or_else(|| "?".into()), args });
             }
             if let Some(err) = b.get("errorDetails").filter(|e| e.is_object()) {
                 let title = err.pointer("/error/details/title").and_then(Value::as_str).unwrap_or("error");
@@ -153,7 +154,12 @@ fn push_bubble(s: &mut Session, b: &Value) {
                     Some("error" | "failed") => Some(false),
                     _ => None,
                 };
-                s.push(Role::Tool, ts, "tool_result", vec![Block::ToolResult { name, ok, text: result_text(result) }]);
+                s.push(
+                    Role::Tool,
+                    ts,
+                    "tool_result",
+                    vec![Block::ToolResult { id: call_id, name, ok, text: result_text(result) }],
+                );
             }
         }
         other => {

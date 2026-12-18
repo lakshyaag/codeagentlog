@@ -1,6 +1,7 @@
 //! Command implementations. Each returns its full output as a string.
 
 pub mod doctor;
+pub mod export;
 pub mod grep;
 pub mod guide;
 pub mod ls;
@@ -18,7 +19,7 @@ use serde::Serialize;
 use crate::Filters;
 use crate::adapters::Roots;
 use crate::catalog::{Catalog, Entry};
-use crate::model::Agent;
+use crate::model::{Agent, Session};
 use crate::scope::Scope;
 use crate::text::{shell_quote, tilde};
 use crate::{style, time};
@@ -88,6 +89,33 @@ impl Filters {
 
 pub fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string_pretty(v)? + "\n")
+}
+
+/// Load a session by reference (via the catalog) or by file path (even outside known roots).
+/// `db`: Cursor's database version of the session.
+pub fn load_session(ctx: &Ctx, catalog: &Catalog, query: &str, db: bool) -> Result<(Session, Option<usize>)> {
+    let path = Path::new(query);
+    let entry = match ctx.resolve(catalog, query) {
+        Ok(i) => Some(i),
+        Err(_) if path.is_file() => None,
+        Err(e) => return Err(e),
+    };
+    let (file, adapter) = match entry {
+        Some(i) => {
+            let m = &catalog.entries[i].meta;
+            (m.path.clone(), ctx.roots.adapter(m.agent))
+        }
+        None => (path.to_path_buf(), ctx.roots.adapter_for_path(path)),
+    };
+    let mut session = adapter.load(&file)?;
+    if let Some(i) = entry {
+        // Catalog metadata includes agent-wide decoration (e.g. Codex thread names).
+        session.meta.title = catalog.entries[i].meta.title.clone();
+    }
+    if db {
+        session = crate::adapters::cursor_db::load(session.meta)?;
+    }
+    Ok((session, entry))
 }
 
 /// `<id>  <start → end> (<age>)  N prompts  M records`

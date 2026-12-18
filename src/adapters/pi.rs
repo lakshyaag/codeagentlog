@@ -101,6 +101,7 @@ fn message(s: &mut Session, rec: &Value, ts: Option<jiff::Timestamp>) -> usize {
         "system" => s.push(Role::System, ts, kind, content_blocks(content)),
         "toolResult" => {
             let mut blocks = vec![Block::ToolResult {
+                id: str_field(msg, "toolCallId").map(String::from),
                 name: str_field(msg, "toolName").map(String::from),
                 ok: msg.get("isError").and_then(Value::as_bool).map(|e| !e),
                 text: content_text(content),
@@ -118,6 +119,7 @@ fn message(s: &mut Session, rec: &Value, ts: Option<jiff::Timestamp>) -> usize {
                     args: json!({ "command": str_field(msg, "command").unwrap_or_default() }),
                 },
                 Block::ToolResult {
+                    id: None,
                     name: Some("bash".into()),
                     ok: Some(exit == Some(0) && !cancelled),
                     text: str_field(msg, "output").unwrap_or_default().to_string(),

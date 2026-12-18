@@ -1,11 +1,8 @@
+use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-
-use super::{Ctx, to_json};
-use crate::adapters::cursor_db;
+use super::{Ctx, load_session, to_json};
 use crate::branches::Branches;
 use crate::catalog::Catalog;
 use crate::model::{Agent, Role, Session, Turn};
@@ -45,9 +42,9 @@ impl Range {
 
 pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<String> {
     let catalog = ctx.catalog(&[]);
-    let (session, entry) = load(ctx, &catalog, &args.id, args.db)?;
+    let (session, entry) = load_session(ctx, &catalog, &args.id, args.db)?;
     let branches = Branches::of(&session.turns);
-    let branch_path = select_branch(branches.as_ref(), &args)?;
+    let branch_path = select_branch(branches.as_ref(), args.branch.as_deref(), args.all_branches)?;
     let range = args.turns.as_deref().map(Range::parse).transpose()?.unwrap_or_default();
     let roles: Vec<Role> = args
         .role
@@ -117,45 +114,22 @@ pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<String> {
     Ok(style::transcript(&out))
 }
 
-/// Load by reference (via the catalog) or by file path (even outside known roots).
-/// `db`: the Cursor database's version of the session.
-fn load(ctx: &Ctx, catalog: &Catalog, query: &str, db: bool) -> Result<(Session, Option<usize>)> {
-    let path = Path::new(query);
-    let entry = match ctx.resolve(catalog, query) {
-        Ok(i) => Some(i),
-        Err(_) if path.is_file() => None,
-        Err(e) => return Err(e),
-    };
-    let (file, adapter) = match entry {
-        Some(i) => {
-            let m = &catalog.entries[i].meta;
-            (m.path.clone(), ctx.roots.adapter(m.agent))
-        }
-        None => (path.to_path_buf(), ctx.roots.adapter_for_path(path)),
-    };
-    let mut session = adapter.load(&file)?;
-    if let Some(i) = entry {
-        // Catalog metadata includes agent-wide decoration (e.g. Codex thread names).
-        session.meta.title = catalog.entries[i].meta.title.clone();
-    }
-    if db {
-        session = cursor_db::load(session.meta)?;
-    }
-    Ok((session, entry))
-}
-
 /// Entry ids on the selected branch; `None` = no filtering.
-fn select_branch(branches: Option<&Branches>, args: &ShowArgs) -> Result<Option<HashSet<String>>> {
+pub(crate) fn select_branch(
+    branches: Option<&Branches>,
+    branch: Option<&str>,
+    all_branches: bool,
+) -> Result<Option<HashSet<String>>> {
     let Some(b) = branches else {
-        if args.branch.is_some() {
+        if branch.is_some() {
             bail!("--branch only applies to tree-shaped sessions (pi)");
         }
         return Ok(None);
     };
-    if args.all_branches {
+    if all_branches {
         return Ok(None);
     }
-    let leaf = match &args.branch {
+    let leaf = match branch {
         Some(prefix) => b.find(prefix).with_context(|| format!("no unique entry matches --branch {prefix}"))?,
         None => b.active_leaf().to_string(),
     };

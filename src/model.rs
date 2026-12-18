@@ -220,6 +220,8 @@ pub enum Block {
         args: Value,
     },
     ToolResult {
+        /// Provider tool-call id this result answers, when recorded.
+        id: Option<String>,
         name: Option<String>,
         ok: Option<bool>,
         text: String,

@@ -6,6 +6,7 @@ mod cache;
 mod catalog;
 mod cmd;
 mod current;
+mod export;
 mod model;
 mod render;
 mod scope;
@@ -86,6 +87,11 @@ enum Command {
         after_help = "Examples:\n  codeagentlog grep 'benchmark-variant' -i\n  codeagentlog grep 'k8s sync' --all --role user,assistant\n  codeagentlog grep 'reward (model|grader)' --regex --since 1w"
     )]
     Grep(GrepArgs),
+    /// Export a session as a machine-readable trajectory (ATIF).
+    #[command(
+        after_help = "Examples:\n  codeagentlog export pi:01a1 > trajectory.json\n  codeagentlog export claude:d3d1 -o out/trajectory.json\n  codeagentlog export pi:01a1 --no-subagents --branch e5"
+    )]
+    Export(ExportArgs),
     /// Print the transcript file path of a session.
     Path {
         /// Session id (`agent:prefix`, unique prefix, or @last[:agent]).
@@ -261,6 +267,36 @@ pub struct GrepArgs {
     limit: usize,
 }
 
+#[derive(Args)]
+pub struct ExportArgs {
+    /// Session id (`agent:prefix`, unique prefix, @last[:agent]) or transcript file path.
+    id: String,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ExportFormat::Atif)]
+    format: ExportFormat,
+    /// Write to FILE instead of stdout.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Don't embed child sessions as ATIF subagent trajectories.
+    #[arg(long)]
+    no_subagents: bool,
+    /// pi: export the branch ending at this entry id (default: the active branch).
+    #[arg(long, value_name = "ENTRY_ID", conflicts_with = "all_branches")]
+    branch: Option<String>,
+    /// pi: export records from every branch, in file order.
+    #[arg(long)]
+    all_branches: bool,
+    /// Cursor only: read from Cursor's database instead of the transcript,
+    /// adding tool results, thinking and timestamps.
+    #[arg(long, conflicts_with_all = ["branch", "all_branches"])]
+    db: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExportFormat {
+    Atif,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     style::init(if cli.json { ColorChoice::Never } else { cli.color });
@@ -271,6 +307,7 @@ fn main() -> ExitCode {
         Command::Ls(a) => cmd::ls::run(&ctx, a),
         Command::Show(a) => cmd::show::run(&ctx, a),
         Command::Grep(a) => cmd::grep::run(&ctx, a),
+        Command::Export(a) => cmd::export::run(&ctx, a),
         Command::Path { id } => cmd::path::run(&ctx, &id),
         Command::Doctor => cmd::doctor::run(&ctx),
         Command::Setup(a) => cmd::setup::run(&ctx, a.yes, a.remove),

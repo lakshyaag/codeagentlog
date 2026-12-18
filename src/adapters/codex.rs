@@ -191,9 +191,10 @@ impl Parser {
                 (Role::Assistant, vec![Block::ToolCall { id, name, args }])
             }
             "function_call_output" | "custom_tool_call_output" | "tool_search_output" | "local_shell_call_output" => {
-                let name = str_field(&p, "call_id").and_then(|id| self.calls.get(id)).cloned();
+                let call_id = str_field(&p, "call_id").map(String::from);
+                let name = call_id.as_deref().and_then(|id| self.calls.get(id)).cloned();
                 let output = p.get("output").or_else(|| p.get("tools")).unwrap_or(&Value::Null);
-                (Role::Tool, output_blocks(name, output))
+                (Role::Tool, output_blocks(name, output, call_id))
             }
             _ => {
                 if ty != "compaction" {
@@ -251,15 +252,15 @@ fn message_blocks(content: &Value) -> Vec<Block> {
 
 /// Tool output: a plain string (sometimes JSON with `output` + `metadata.exit_code`)
 /// or an array of `input_text` / `input_image` blocks.
-fn output_blocks(name: Option<String>, output: &Value) -> Vec<Block> {
+fn output_blocks(name: Option<String>, output: &Value, id: Option<String>) -> Vec<Block> {
     if let Value::String(s) = output
         && let Ok(v) = serde_json::from_str::<Value>(s)
         && let Some(text) = str_field(&v, "output")
     {
         let ok = v.pointer("/metadata/exit_code").and_then(Value::as_i64).map(|c| c == 0);
-        return vec![Block::ToolResult { name, ok, text: text.to_string() }];
+        return vec![Block::ToolResult { id, name, ok, text: text.to_string() }];
     }
-    let mut blocks = vec![Block::ToolResult { name, ok: None, text: content_text(output) }];
+    let mut blocks = vec![Block::ToolResult { id, name, ok: None, text: content_text(output) }];
     blocks.extend(
         output
             .as_array()

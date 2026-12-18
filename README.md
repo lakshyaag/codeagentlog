@@ -119,6 +119,24 @@ A session can be named `agent:prefix`, any unique prefix, a file path, or `@last
 - On a terminal, output is colored and paged with `less -FRX`. `--color always|never`, `NO_COLOR`,
   `FORCE_COLOR`, `--no-pager`, and `$CODEAGENTLOG_PAGER` / `$PAGER` change that.
 
+### Export a trajectory
+
+```sh
+codeagentlog export claude:d3d1 > trajectory.json          # ATIF-v1.8 on stdout
+codeagentlog export pi:01a1 -o out/trajectory.json         # write to a file
+codeagentlog export pi:01a1 --branch e5 --no-subagents     # a specific branch, no embedded children
+```
+
+`export` writes [ATIF](https://docs.harborframework.com/agents/atif), the Harbor Agent Trajectory
+Interchange Format: full text, thinking (`reasoning_content`), tool calls, their results
+(`observation.results` with `source_call_id`), and timestamps. Child sessions are embedded as
+`subagent_trajectories` and linked from the tool call that spawned them (`--no-subagents` skips
+them). Events and model switches have no ATIF equivalent; they are counted in
+`extra.codeagentlog.dropped_records`. The output passes Harbor's trajectory validator and is
+accepted as-is by trajectory models such as LangChain's raven-1. Export pins ATIF-v1.8: v2.0 is
+still a working draft and raven-1 only reads v1.x objects with `steps`. `--db` reads Cursor's database
+view, which has tool results and thinking that its transcripts omit.
+
 ## How it behaves
 
 - Records are numbered once, in file order. `--events`, `--tools none`, and `--branch` hide

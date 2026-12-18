@@ -1,0 +1,160 @@
+{
+  "agent": {
+    "extra": {
+      "codeagentlog": {
+        "version": "0.3.0"
+      }
+    },
+    "model_name": "claude-opus-test",
+    "name": "claude-code",
+    "version": "unknown"
+  },
+  "extra": {
+    "codeagentlog": {
+      "agent": "claude",
+      "cwds": [
+        "/work/proj"
+      ],
+      "dropped_records": 3,
+      "git_branch": "main",
+      "path": "~/claude/projects/-work-proj/11111111-2222-4333-8444-555555555555.jsonl",
+      "prompt_count": 1,
+      "record_count": 9,
+      "session_id": "claude:11111111-2222-4333-8444-555555555555",
+      "started": "2026-10-02T09:00:00Z",
+      "title": {
+        "source": "ai-title",
+        "text": "Dataset sync flow"
+      },
+      "updated": "2026-10-02T09:00:07Z",
+      "version": "0.3.0"
+    }
+  },
+  "final_metrics": {
+    "total_steps": 4
+  },
+  "notes": "Exported by codeagentlog from a claude session. Events, model switches and unselected branches are omitted from steps and summarized in extra.codeagentlog.",
+  "schema_version": "ATIF-v1.8",
+  "session_id": "11111111-2222-4333-8444-555555555555",
+  "steps": [
+    {
+      "message": "find the dataset sync flow",
+      "source": "user",
+      "step_id": 1,
+      "timestamp": "2026-10-02T09:00:00Z"
+    },
+    {
+      "message": "",
+      "model_name": "claude-opus-test",
+      "observation": {
+        "results": [
+          {
+            "content": "x.csv\ny.csv",
+            "source_call_id": "toolu_1"
+          },
+          {
+            "content": "Async agent launched",
+            "source_call_id": "toolu_2",
+            "subagent_trajectory_ref": [
+              {
+                "session_id": "11111111-2222-4333-8444-555555555555/abc123",
+                "trajectory_id": "claude:11111111-2222-4333-8444-555555555555/abc123"
+              }
+            ]
+          }
+        ]
+      },
+      "source": "agent",
+      "step_id": 2,
+      "timestamp": "2026-10-02T09:00:01Z",
+      "tool_calls": [
+        {
+          "arguments": {
+            "command": "ls"
+          },
+          "function_name": "Bash",
+          "tool_call_id": "toolu_1"
+        },
+        {
+          "arguments": {
+            "description": "Inspect datasets",
+            "prompt": "look"
+          },
+          "function_name": "Agent",
+          "tool_call_id": "toolu_2"
+        }
+      ]
+    },
+    {
+      "message": "The sync flow lives in sync.py.",
+      "model_name": "claude-opus-test",
+      "source": "agent",
+      "step_id": 3,
+      "timestamp": "2026-10-02T09:00:06Z"
+    },
+    {
+      "message": "AGENTS.md loaded",
+      "source": "system",
+      "step_id": 4,
+      "timestamp": "2026-10-02T09:00:07Z"
+    }
+  ],
+  "subagent_trajectories": [
+    {
+      "agent": {
+        "extra": {
+          "codeagentlog": {
+            "version": "0.3.0"
+          }
+        },
+        "name": "claude-code",
+        "version": "unknown"
+      },
+      "extra": {
+        "codeagentlog": {
+          "agent": "claude",
+          "child_kind": "general-purpose",
+          "cwds": [
+            "/work/proj"
+          ],
+          "dropped_records": 0,
+          "git_branch": "main",
+          "parent_id": "11111111-2222-4333-8444-555555555555",
+          "path": "~/claude/projects/-work-proj/11111111-2222-4333-8444-555555555555/subagents/agent-abc123.jsonl",
+          "prompt_count": 1,
+          "record_count": 2,
+          "session_id": "claude:11111111-2222-4333-8444-555555555555/abc123",
+          "started": "2026-10-02T09:00:03Z",
+          "title": {
+            "source": "description",
+            "text": "Inspect datasets"
+          },
+          "updated": "2026-10-02T09:00:04Z",
+          "version": "0.3.0"
+        }
+      },
+      "final_metrics": {
+        "total_steps": 2
+      },
+      "notes": "Exported by codeagentlog from a claude session. Events, model switches and unselected branches are omitted from steps and summarized in extra.codeagentlog.",
+      "schema_version": "ATIF-v1.8",
+      "session_id": "11111111-2222-4333-8444-555555555555/abc123",
+      "steps": [
+        {
+          "message": "Inspect the datasets",
+          "source": "user",
+          "step_id": 1,
+          "timestamp": "2026-10-02T09:00:03Z"
+        },
+        {
+          "message": "Datasets look fine: walrus-free.",
+          "source": "agent",
+          "step_id": 2,
+          "timestamp": "2026-10-02T09:00:04Z"
+        }
+      ],
+      "trajectory_id": "claude:11111111-2222-4333-8444-555555555555/abc123"
+    }
+  ],
+  "trajectory_id": "claude:11111111-2222-4333-8444-555555555555"
+}
