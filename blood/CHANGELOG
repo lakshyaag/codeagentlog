@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0-alpha.1 - 2026-12-29
+
 * Added a standalone Apple Silicon macOS preview of all nine `codeagentlog` commands, including ATIF export, for pi, Claude Code, Codex and Cursor. The stable Rust installers are unchanged. #1
 * Added `grep --session` (`-s`), Cursor `grep --db`, `show --head`, comma-separated turn selections and inclusive hyphenated ranges. #1
 * Added `ls --last-prompts` as an alias for `--recent` and clarified how to search across folders or use regular expressions. #1

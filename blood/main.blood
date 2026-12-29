@@ -1,6 +1,6 @@
 namespace codeagentlog
 
-priv const APP_VERSION: str = "0.4.0-dev.0"
+priv const APP_VERSION: str = "0.4.0-alpha.1"
 
 priv fn execute(o: Options) -> str needs { Host, Dates, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     if o.cmd == "help" { return HELP.clone() }
