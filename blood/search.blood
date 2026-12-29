@@ -1,0 +1,180 @@
+namespace codeagentlog
+
+priv fn collect_text(v: std.json.Value, mut out: Vec<str>) {
+    if v.as_str() is .Some(s) { out.push(s.clone()); return }
+    if v.is_number() { out.push(json(v)); return }
+    for item in list(v) { collect_text(item,mut out) }
+    for k in keys(v) {
+        if !one_of(k,BOOKKEEPING) && !one_of(k,"data,encrypted_content,signature,thinkingSignature,textSignature,image_url") {
+            collect_text(field(v,k),mut out)
+        }
+    }
+}
+priv fn searchable(t: Turn, thoughts: bool) -> str {
+    let parts: Vec<str> = []
+    for b in t.blocks {
+        if (b.tag=="thinking") != thoughts || b.tag=="image" { continue }
+        if b.tag=="event" || b.tag=="tool_call" {
+            let items: Vec<str> = []
+            collect_text(b.data,mut items)
+            let label = if b.tag=="event" { b.text.clone() } else { b.name.clone() }
+            parts.push("$label ${std.text.join(items," ")}")
+        } else { parts.push(b.text.clone()) }
+    }
+    std.text.join(parts,"\n")
+}
+priv fn pattern(o: Options) -> str {
+    let pat = if has(o,"ignore-case") { "(?i)" } else { "" }
+    if has(o,"regex") { pat.push(arg(o)); return move pat }
+    for c in arg(o).chars() {
+        let ch = ""
+        std.text.push_char(mut ch,c)
+        if r#"\.^$|?*+()[]{}"#.contains(ch) { pat.push("\\") }
+        pat.push(ch)
+    }
+    move pat
+}
+priv fn flatten(s: str, edges: bool) -> str {
+    let core = std.text.join(std.text.split_whitespace(s)," ")
+    if !edges || core.is_empty() { return core.clone() }
+    let left = if std.text.trim_start(s).len() < s.len() { " " } else { "" }
+    let right_edge = if std.text.trim_end(s).len() < s.len() { " " } else { "" }
+    "$left$core$right_edge"
+}
+priv fn excerpt(text: str, hit: regex.Span, n: u64) -> Vec<str> {
+    let start = text.floor_char_boundary(hit.lo)
+    let end = text.floor_char_boundary(hit.hi)
+    let lo = start
+    let hi = end
+    let count: u64 = 0
+    while count<n && lo>0 { lo = text.floor_char_boundary(lo-1); count += 1 }
+    count = 0
+    while count<n && hi<text.len() {
+        hi += 1
+        while hi<text.len() && !text.is_char_boundary(hi) { hi += 1 }
+        count += 1
+    }
+    let a = if lo>0 { "…" } else { "" }
+    let z = if hi<text.len() { "…" } else { "" }
+    ["$a${flatten(text[lo..start],true)}",flatten(text[start..end],false),"${flatten(text[end..hi],true)}$z"]
+}
+@derive(std.Json)
+priv struct Hit { turn: u64, role: str, snippet: Vec<str>, more_in_turn: u64, reveal: Vec<str> }
+priv fn search_log(o: Options, re: regex.Matcher, s: Session) -> Vec<Hit> fails { Problem } {
+    let path = branches(s,"",false)?
+    let hits: Vec<Hit> = []
+    let n = num(o,"context",80)
+    for t in s.turns {
+        if !role_allowed(o,t) { continue }
+        let body = searchable(t,false)
+        let first = regex.find(re,body)
+        let flags: Vec<str> = []
+        let role = t.role.clone()
+        if first.is_none() {
+            body = searchable(t,true)
+            first = regex.find(re,body)
+            flags.push("--thinking")
+            role.push(" thinking")
+        }
+        let .Some(hit) = first else { continue }
+        if t.aux { flags.push("--events") }
+        if !visible(path,t) { flags.push("--branch ${reveal_branch(path,t)}") }
+        let more_hits: u64 = 0
+        let pos = hit.hi
+        while pos < body.len() {
+            let .Some(next) = regex.find_at(re,body,pos) else { break }
+            if next.hi <= pos { pos += 1; while pos<body.len() && !body.is_char_boundary(pos) { pos += 1 }; continue }
+            more_hits += 1
+            pos = next.hi
+        }
+        hits.push(Hit { turn: t.idx, role: move role, snippet: excerpt(body,hit,n), more_in_turn: more_hits, reveal: move flags })
+    }
+    move hits
+}
+priv fn report_hits(o: Options, c: Catalog, i: u64, hits: Vec<Hit>) -> str needs { Host } {
+    let m = c.entries[i]
+    let id = uid(m)
+    let j = owner(c,i)
+    let dir = folder(o,c.entries[j])
+    let parent = if j==i { "" } else { uid(c.entries[j]) }
+    let current = c.current == id || (!parent.is_empty() && c.current == parent)
+    if o.machine {
+        return obj([pair("id",json(id)),pair("cwd",json(dir)),pair("updated",json(iso(m.end))),pair("prompts",json(m.prompts)),
+            pair("records",json(m.count)),pair("child_of",nullable(parent)),pair("current",json(current)),pair("hits",json(hits))])
+    }
+    let out = "$id  $dir  ${day(m.end)}  ${m.prompts} prompts  ${m.count} records"
+    if !parent.is_empty() { out.push("  child of $parent") }
+    if current { out.push("  (current)") }
+    out.push("\n")
+    let order: Vec<u64> = []
+    for events in [false,true] {
+        for k in 0..hits.len() { if (hits[k].role=="event")==events { order.push(k) } }
+    }
+    let rest: Vec<str> = []
+    for k in 0..std.num.min(order.len(),20) {
+        let h = hits[order[k]]
+        if k>=5 { rest.push("${h.turn}"); continue }
+        out.push("  [${h.turn}] ${h.role}: ${std.text.join(h.snippet,"")}")
+        if h.more_in_turn>0 { out.push(" (+${h.more_in_turn} more)") }
+        out.push("\n")
+        if !h.reveal.is_empty() { out.push("      → codeagentlog show ${quote(id)} --turns ${h.turn} ${std.text.join(h.reveal," ")}\n") }
+    }
+    if hits.len()>20 { rest.push("…") }
+    if hits.len()>5 { out.push("  … +${hits.len()-5} more hits at [${std.text.join(rest,", ")}]\n") }
+    if hits[order[0]].reveal.is_empty() { out.push("  → codeagentlog show ${quote(id)} --turns ${hits[order[0]].turn}~5\n") }
+    out.push("\n")
+    move out
+}
+priv fn prefilter(path: str, needle: str, re: regex.Matcher, literal: bool) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    if literal {
+        if std.bytes.find(bytes,0,bytes.len(),needle) < bytes.len() { return true }
+    } else if re.find_bytes_at(bytes,0).is_some() { return true }
+    // An escaped ASCII character can hide an otherwise literal match.
+    std.bytes.find(bytes,0,bytes.len(),r"\u") < bytes.len()
+}
+// Only the stateless read/filter runs concurrently. Keep ordering, JSON decoding,
+// SQLite and presentation on the caller, and discard each worker's buffer promptly.
+priv fn candidates(paths: Vec<str>, needle: str, re: regex.Matcher, literal: bool) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } {
+    if paths.len()<8 {
+        let results: Vec<bool> = []
+        for path in paths { results.push(prefilter(path,needle,re,literal)) }
+        return move results
+    }
+    std.tasks.par_map_dynamic(paths.view_of(),1) { path => prefilter(path,needle,re,literal) }
+}
+priv fn grep(o: Options, c: Catalog) -> str needs { Host, Dates, std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let .Ok(re) = (try regex.Matcher.compile(pattern(o),regex.CompileOptions {})) else { fail Problem { msg: "invalid or unsupported regular expression" } }
+    let needle = arg(o)
+    let literal = !has(o,"regex") && !has(o,"ignore-case")
+    let fast = !needle.is_empty() && !has(o,"regex")
+    for ch in needle.chars() {
+        if ch < 32 || ch >= 127 || ch == 34 || ch == 92 { fast = false }
+    }
+    let limit = num(o,"limit",20)
+    let total: u64 = 0
+    let results: Vec<str> = []
+    let indexes: Vec<u64> = []
+    let paths: Vec<str> = []
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        if m.end < o.since || !in_scope(o,c.entries[owner(c,i)]) { continue }
+        indexes.push(i)
+        paths.push(m.path.clone())
+    }
+    let possible = if fast { candidates(paths,needle,re,literal) } else { Vec.filled(paths.len(),true) }
+    for j in 0..indexes.len() {
+        if !possible[j] { continue }
+        let i = indexes[j]
+        let m = c.entries[i]
+        let .Ok(s) = (try read_log(m.agent,m.path,m.end)) else { continue }
+        let hits = search_log(o,re,s)?
+        if hits.is_empty() { continue }
+        total += 1
+        if total<=limit { results.push(report_hits(o,c,i,hits)) }
+    }
+    if o.machine { return obj([pair("total_sessions",json(total)),pair("sessions",arr(results))]) }
+    if total==0 { return "no matches for ${json(needle)}\n" }
+    if total>limit { results.push("-- $limit of $total sessions shown. more: ${more(o)}\n") }
+    std.text.join(results,"")
+}

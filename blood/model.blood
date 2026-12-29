@@ -1,0 +1,152 @@
+namespace codeagentlog
+
+// Parsing is reentrant; the terminal and SQLite connection are deliberately not shared.
+priv shareable extern service Dates {
+    fn parse(s: [u8]) -> i64 = "cal_parse"
+}
+priv extern service Host {
+    fn now() -> i64 = "cal_now"
+    fn date(ms: i64, utc: i32, mut out: [u8]) -> u64 = "cal_date"
+    fn real(path: [u8], mut out: [u8]) -> u64 = "cal_real"
+    fn macos() -> i32 = "cal_macos"
+    fn tty(fd: i32) -> i32 = "cal_tty"
+    fn confirm() -> i32 = "cal_confirm"
+    fn page(cmd: [u8], text: [u8]) -> i32 = "cal_page"
+    fn open(path: [u8], readonly: i32) -> i32 = "cal_open"
+    fn close() = "cal_close"
+    fn sql(query: [u8], a: [u8], b: [u8]) -> i32 = "cal_sql"
+    fn copy(mut out: [u8]) = "cal_copy"
+}
+
+priv struct Problem { msg: str }
+
+@derive(std.Json)
+priv struct Meta {
+    agent: str, path: str, id: str = "", cwds: Vec<str> = [], git: str = ""
+    title: str = "", source: str = "", model: str = "", parent: str = "", child: str = ""
+    spawn: str = "", fork: str = "", continued: str = "", start: i64 = 0, end: i64 = 0
+    prompts: u64 = 0, count: u64 = 0, first: Vec<str> = [], last: Vec<str> = []
+    bad: u64 = 0, unknown: Map<str,u64> = Map.new()
+}
+
+priv struct Block {
+    tag: str, text: str = "", name: str = "", id: str = "", status: str = ""
+    data: std.json.Value = .Null, bytes: u64 = 0
+}
+priv struct Turn {
+    idx: u64 = 0, role: str = "event", kind: str, ts: i64 = 0, aux: bool = false
+    node: str = "", parent: str = "", blocks: Vec<Block> = []
+}
+priv struct Session { meta: Meta, turns: Vec<Turn> = [] }
+priv struct Parser {
+    names: Map<str,str> = Map.new(), messages: Map<str,u64> = Map.new()
+    slug: str = "", dirs: Vec<str> = [], seen: bool = false
+}
+
+priv fn uid(m: Meta) -> str { "${m.agent}:${m.id}" }
+priv fn pick(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+priv fn at(v: Vec<str>, i: u64) -> str { v.get_cloned(i) ?? "" }
+priv fn one_of(s: str, list: str) -> bool { list.split(",").contains(s) }
+priv fn sub(n: u64, k: u64) -> u64 { if n > k { n - k } else { 0 } }
+priv fn cut(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let i: u64 = 0
+    let count: u64 = 0
+    for c in s.chars() {
+        if count == n { break }
+        i += 1
+        if c >= 128 { i += 1 }
+        if c >= 2048 { i += 1 }
+        if c >= 65536 { i += 1 }
+        count += 1
+    }
+    s[0..i].clone()
+}
+priv fn snippet(s: str, n: u64) -> str {
+    let t = std.text.join(std.text.split_whitespace(s), " ")
+    let head = cut(t,n)
+    if head.len() < t.len() { "$head…" } else { move head }
+}
+priv fn field(v: std.json.Value, k: str) -> std.json.Value { v.get(k) ?? .Null }
+priv fn val(v: std.json.Value, k: str) -> str {
+    let .Some(x) = v.get_view(k) else { return "" }
+    x.as_str() ?? ""
+}
+priv fn flag(v: std.json.Value, k: str) -> bool { field(v,k).as_bool() ?? false }
+priv fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.is_array() {
+        for i in 0..v.len() { out.push(v.at(i) ?? .Null) }
+    }
+    move out
+}
+priv fn keys(v: std.json.Value) -> Vec<str> {
+    if v is .Object { keys: names, .. } { return Vec { items: names.clone() } }
+    []
+}
+priv fn embedded(v: std.json.Value) -> std.json.Value {
+    if v.as_str() is .Some(t) { return std.json.Value.parse(t) ?? v.clone() }
+    v.clone()
+}
+priv fn json<T: std.Json>(v: T) -> str { std.json.encode(v) }
+priv fn pretty(s: str) -> str { std.json.format_pretty(s) ?? s.clone() }
+priv fn nullable(s: str) -> str { if s.is_empty() { "null" } else { json(s) } }
+priv fn arr(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
+priv fn obj(fields: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for f in fields { if !f.is_empty() { parts.push(f.clone()) } }
+    parts.sort()
+    "{${std.text.join(parts, ",")}}"
+}
+priv fn pair(k: str, raw: str) -> str { "${json(k)}:$raw" }
+priv fn named(k: str, s: str) -> str { if s.is_empty() { "" } else { pair(k,json(s)) } }
+priv fn stamp(v: std.json.Value) -> i64 {
+    if v.as_i64() is .Some(n) { return n }
+    let .Ok(ts) = (try std.time.parse_rfc3339(v.as_str() ?? "")) else { return 0 }
+    ts.ns / 1000000
+}
+priv fn date(ms: i64, utc: i32) -> str needs { Host } {
+    let buf8: Vec<u8> = Vec.filled(64,0)
+    let n = Host.date(ms, utc, mut buf8.items.slice_mut(0,64))
+    std.text.from_utf8_slice(buf8.view_of()[0..n]) ?? ""
+}
+priv fn iso(ms: i64) -> str needs { Host } {
+    let d = date(ms,1)
+    if ms % 1000 == 0 { return "${d}Z" }
+    let frac = "${1000 + ms % 1000}"
+    let end: u64 = if frac.ends_with("00") { 2 } else if frac.ends_with("0") { 3 } else { 4 }
+    "${d}.${frac[1..end]}Z"
+}
+priv fn local(ms: i64) -> str needs { Host } { date(ms,0) }
+priv fn day(ms: i64) -> str needs { Host } { cut(local(ms),10) }
+priv fn span(m: Meta) -> str needs { Host } {
+    let a = cut(local(m.start),16)
+    let b = cut(local(m.end),16)
+    if b.len() == 16 && cut(a,10) == cut(b,10) { return "$a → ${b[11..]}" }
+    "$a → $b"
+}
+priv fn age(ms: i64) -> str needs { Host } {
+    let d = (Host.now() - ms) / 1000
+    if d < 120 { return "now" }
+    if d < 3600 { return "${d/60}m" }
+    if d < 86400 { return "${d/3600}h" }
+    if d < 1209600 { return "${d/86400}d" }
+    if d < 5184000 { return "${d/604800}w" }
+    if d < 31536000 { return "${d/2592000}mo" }
+    "${d/31536000}y"
+}
+priv fn canonical(path: str) -> str needs { Host } {
+    let bytes: Vec<u8> = Vec.filled(4096,0)
+    let n = Host.real(path,mut bytes.items.slice_mut(0,4096))
+    if n == 0 { return std.path.normalize(path) }
+    std.text.from_utf8_slice(bytes.view_of()[0..n]) ?? path.clone()
+}
+priv fn parent_dir(path: str) -> str { std.path.parent(path) ?? "" }
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
+priv fn sql_text(query: str, key: str) -> str needs { Host } {
+    let n = Host.sql(query,key,"")
+    if n <= 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(n.to_u64(),0)
+    Host.copy(mut bytes.items.slice_mut(0,n.to_u64()))
+    std.text.from_utf8(bytes) ?? ""
+}

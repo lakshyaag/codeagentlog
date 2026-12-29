@@ -1,0 +1,191 @@
+namespace codeagentlog
+
+// Keep calls and observations editable until all child trajectories have been linked.
+priv struct Observation {
+    id: str = "", text: Option<str> = .None, error: bool = false, refs: Vec<str> = []
+}
+priv struct Step {
+    source: str, ts: i64 = 0, kind: str = "", message: str = "", reasoning: str = ""
+    calls: Vec<str> = [], ids: Vec<str> = [], results: Vec<Observation> = []
+}
+priv struct Pending { id: str, name: str }
+priv struct Trajectory {
+    steps: Vec<Step> = [], pending: Vec<Pending> = [], open: bool = false
+    owner: Option<u64> = .None, serial: u64 = 0, dropped: u64 = 0
+}
+priv fn arguments(v: std.json.Value) -> str {
+    if v.is_null() { return "{}" }
+    let parsed = embedded(v)
+    if parsed.is_object() { return compact(parsed,false) }
+    obj([pair("value",json(v))])
+}
+priv fn append_line(mut dst: str, line: str) {
+    if line.is_empty() { return }
+    if !dst.is_empty() { dst.push("\n") }
+    dst.push(line)
+}
+priv fn image_text(b: Block) -> str {
+    let n = b.bytes
+    let size = if n >= 1048576 { "${decimal(n,1048576)} MB" } else if n>=1024 { "${(n+1023)/1024} KB" } else { "$n B" }
+    "[image: ${pick(b.name,"unknown")}, $size]"
+}
+priv fn take_call(mut pending: Vec<Pending>, b: Block) -> str {
+    let index = pending.len()
+    for i in 0..pending.len() {
+        if (!b.id.is_empty() && pending[i].id == b.id) || (b.id.is_empty() && pending[i].name == b.name) { index=i; break }
+    }
+    if index==pending.len() && b.id.is_empty() { index=0 }
+    if index>=pending.len() { return "" }
+    let id = pending[index].id.clone()
+    let rest: Vec<Pending> = []
+    for i in 0..pending.len() { if i!=index { rest.push(pending[i].clone()) } }
+    pending=move rest
+    move id
+}
+priv fn add_turn(mut tr: Trajectory, t: Turn) {
+    let bash = t.role == "bash"
+    let tool = t.role == "tool"
+    if !tool && t.role!="assistant" && !bash {
+        let step = Step { source: if t.role=="user" { "user" } else { "system" }, ts:t.ts }
+        for b in t.blocks {
+            let line = match b.tag { "image" => image_text(b), "tool_call" => "[tool call: ${b.name}]", _ => std.text.trim_end(b.text) }
+            append_line(mut step.message,line)
+        }
+        tr.steps.push(move step)
+        tr.pending=[]
+        tr.owner=.None
+        tr.open=false
+        return
+    }
+    if tool && tr.owner.is_none() {
+        tr.owner=.Some(tr.steps.len())
+        tr.steps.push(Step { source:"agent", kind:"orphan_tool_result", ts:t.ts })
+    } else if !tool && (bash || !tr.open || !tr.pending.is_empty()) {
+        tr.pending=[]
+        tr.owner=.Some(tr.steps.len())
+        tr.steps.push(Step { source:"agent", kind: if bash { "bash_execution" } else { "" }, ts:t.ts })
+    }
+    let .Some(i) = tr.owner else { return }
+    let last: Option<u64> = .None
+    for b in t.blocks {
+        match b.tag {
+            "text" => append_line(mut tr.steps[i].message,std.text.trim_end(b.text)),
+            "thinking" => append_line(mut tr.steps[i].reasoning,std.text.trim_end(b.text)),
+            "tool_call" => {
+                tr.serial+=1
+                let id = pick(b.id,"call_${t.idx}_${tr.serial}")
+                tr.steps[i].calls.push(obj([pair("tool_call_id",json(id)),pair("function_name",json(b.name)),pair("arguments",arguments(b.data))]))
+                tr.steps[i].ids.push(id.clone())
+                tr.pending.push(Pending { id: id.clone(), name:b.name.clone() })
+            },
+            "tool_result" => {
+                let id = take_call(mut tr.pending,b)
+                last=.Some(tr.steps[i].results.len())
+                tr.steps[i].results.push(Observation { id: id.clone(), text:.Some(std.text.trim_end(b.text)), error:b.status=="error" })
+            },
+            "image" => {
+                let text = image_text(b)
+                if last is .Some(j) {
+                    let body = tr.steps[i].results[j].text.clone() ?? ""
+                    append_line(mut body,text)
+                    tr.steps[i].results[j].text = .Some(move body)
+                } else if tool {
+                    last=.Some(tr.steps[i].results.len())
+                    tr.steps[i].results.push(Observation { text:.Some(text.clone()) })
+                } else { append_line(mut tr.steps[i].message,text) }
+            },
+            _ => {},
+        }
+    }
+    tr.open = !tool && !bash
+    if bash { tr.pending=[]; tr.owner=.None }
+}
+priv fn attach(mut steps: Vec<Step>, child: Meta) {
+    let reference = obj([pair("trajectory_id",json(uid(child))),pair("session_id",json(child.id))])
+    let fallback: Option<u64> = .None
+    for i in 0..steps.len() {
+        if steps[i].source!="agent" { continue }
+        fallback=.Some(i)
+        if child.spawn.is_empty() || !steps[i].ids.contains(child.spawn) { continue }
+        for r in mut steps[i].results {
+            if r.id==child.spawn { r.refs.push(reference.clone()); return }
+        }
+        steps[i].results.push(Observation { id:child.spawn.clone(), refs:[reference.clone()] })
+        return
+    }
+    if fallback is .Some(i) { steps[i].results.push(Observation { refs:[reference.clone()] }) }
+}
+priv fn extra(raw: str) -> str { pair("extra",obj([pair("codeagentlog",raw)])) }
+priv fn step_json(step: Step, index: u64, model: str) -> str needs { Host } {
+    let fields: Vec<str> = [pair("source",json(step.source)),pair("message",json(step.message)),pair("step_id",json(index))]
+    if step.ts!=0 { fields.push(pair("timestamp",json(iso(step.ts)))) }
+    if !step.kind.is_empty() { fields.push(extra(obj([pair("kind",json(step.kind))]))) }
+    if step.source=="agent" {
+        if step.kind.is_empty() {
+            fields.push(named("model_name",model))
+            fields.push(named("reasoning_content",step.reasoning))
+        } else { fields.push(pair("llm_call_count","0")) }
+        if !step.calls.is_empty() { fields.push(pair("tool_calls",arr(step.calls))) }
+    }
+    if !step.results.is_empty() {
+        let results: Vec<str> = []
+        for r in step.results {
+            let values: Vec<str> = [named("source_call_id",r.id)]
+            if r.text is .Some(s) { values.push(pair("content",json(s))) }
+            if r.error { values.push(pair("extra",obj([pair("is_error","true")]))) }
+            if !r.refs.is_empty() { values.push(pair("subagent_trajectory_ref",arr(r.refs))) }
+            results.push(obj(values))
+        }
+        fields.push(pair("observation",obj([pair("results",arr(results))])))
+    }
+    obj(fields)
+}
+priv fn trajectory(o: Options, c: Catalog, s: Session, depth: u64) -> str needs { Host, Dates, std.sys.Fs } fails { Problem } {
+    if depth>32 { fail Problem { msg:"cyclic or deeply nested child sessions" } }
+    let m = s.meta
+    let branch = if depth==0 { opt(o,"branch") } else { "" }
+    let b = branches(s,branch,has(o,"all-branches"))?
+    let tr = Trajectory {}
+    for t in s.turns {
+        if t.aux || !visible(b,t) || !one_of(t.role,"assistant,user,system,developer,tool,bash") { tr.dropped+=1; continue }
+        add_turn(mut tr,t)
+    }
+    if tr.steps.is_empty() { tr.steps.push(Step { source:"system",kind:"empty_session" }) }
+    let children: Vec<str> = []
+    if !has(o,"no-subagents") {
+        for i in kids(c,m) {
+            let child = c.entries[i]
+            let sub_session = load(o,child)?
+            children.push(trajectory(o,c,sub_session,depth+1)?)
+            attach(mut tr.steps,child)
+        }
+    }
+    let steps: Vec<str> = []
+    for i in 0..tr.steps.len() { steps.push(step_json(tr.steps[i],i+1,m.model)) }
+    let version = named("version","0.3.0")
+    let info: Vec<str> = [version.clone(),named("agent",m.agent),named("session_id",uid(m)),named("path",tilde(o,m.path)),pair("cwds",json(m.cwds)),
+        named("git_branch",m.git),named("parent_id",m.parent),named("child_kind",m.child),named("started",iso(m.start)),named("updated",iso(m.end)),
+        pair("prompt_count",json(m.prompts)),pair("record_count",json(m.count)),pair("dropped_records",json(tr.dropped)),named("branch",b.selected)]
+    if !m.title.is_empty() { info.push(pair("title",title_json(m))) }
+    let name = if m.agent=="claude" { "claude-code" } else { m.agent.clone() }
+    let agent = obj([named("name",name),named("version","unknown"),named("model_name",m.model),extra(obj([version.clone()]))])
+    let notes = "Exported by codeagentlog from a ${m.agent} session. Events, model switches and unselected branches are omitted from steps and summarized in extra.codeagentlog."
+    let root_fields: Vec<str> = [named("schema_version","ATIF-v1.8"),named("trajectory_id",uid(m)),named("session_id",m.id),pair("agent",agent),
+        named("notes",notes),pair("steps",arr(steps)),pair("final_metrics",obj([pair("total_steps",json(steps.len()))])),extra(obj(info))]
+    if !children.is_empty() { root_fields.push(pair("subagent_trajectories",arr(children))) }
+    obj(root_fields)
+}
+priv fn export_session(o: Options, c: Catalog, s: Session) -> str needs { Host, Dates, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let out = "${pretty(trajectory(o,c,s,0)?)}\n"
+    let path = opt(o,"output")
+    if path.is_empty() { return move out }
+    if std.sys.Fs.exists(path) ?? false {
+        let dest = canonical(path)
+        if dest==canonical(s.meta.path) || dest==canonical(o.db) || dest==canonical(o.cache) { fail Problem { msg:"refusing to overwrite session data" } }
+        for m in c.entries { if canonical(m.path)==dest { fail Problem { msg:"refusing to overwrite session data" } } }
+    }
+    let dir = parent_dir(path)
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path,out)?
+    "wrote ${tilde(o,path)} (${out.len()} bytes)\n"
+}

@@ -1,0 +1,202 @@
+namespace codeagentlog
+
+priv const BOOKKEEPING: str = "type,id,parentId,timestamp,sessionId,session_id,uuid,parentUuid,leafUuid,messageId,promptId,requestId,thread_id,turn_id,cwd,gitBranch,version,entrypoint,userType,isSidechain"
+priv fn compact(v: std.json.Value, strip: bool) -> str {
+    if !v.is_object() { return json(v) }
+    let fields: Vec<str> = []
+    for name in keys(v) {
+        if !strip || !one_of(name,BOOKKEEPING) { fields.push(pair(name,json(field(v,name)))) }
+    }
+    obj(fields)
+}
+priv fn indent_lines(text: str, pad: str) -> str { "$pad${text.replace("\n","\n$pad")}" }
+priv fn preview(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() <= 6 && std.text.char_count(text) <= 300 { return text.clone() }
+    let out = ""
+    for i in 0..std.num.min(lines.len(),4) {
+        if std.text.char_count(out) >= 200 { break }
+        out.push("${cut(lines[i],200)}\n")
+    }
+    "$out…\n(last) ${cut(at(lines,sub(lines.len(),1)).trim(),200)}"
+}
+priv fn decimal(n: u64, unit: u64) -> str {
+    let tenths = (n*10+unit/2)/unit
+    "${tenths/10}.${tenths%10}"
+}
+priv fn size_label(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    if n < 1048576 { return "${decimal(n,1024)}KB" }
+    "${decimal(n,1048576)}MB"
+}
+priv fn display_block(o: Options, t: Turn, b: Block, spawns: Map<str,str>) -> str {
+    let full = opt(o,"tools")=="full"
+    match b.tag {
+        "text" => std.text.trim_end(b.text),
+        "thinking" => {
+            if b.text.is_empty() { return "[reasoning, encrypted]" }
+            if has(o,"thinking") { return "[thinking]\n${indent_lines(std.text.trim_end(b.text),"  ")}" }
+            "[thinking, ${std.text.char_count(b.text)} chars]"
+        },
+        "tool_call" => {
+            let args = if b.data.is_null() { "" } else { b.data.as_str() ?? compact(b.data,false) }
+            if full && !b.data.is_str() { args = pretty(args) }
+            if !full { args = snippet(args,200) }
+            let line = "  → ${b.name}"
+            if args.contains("\n") { line.push("\n${indent_lines(args,"    ")}") } else { line.push(" $args") }
+            if spawns.lookup(b.id) is .Some(child) { line.push("\n  → child $child") }
+            move line
+        },
+        "tool_result" => {
+            let n = std.text.char_count(b.text)
+            let chars = if n < 1000 { "$n" } else { "${decimal(n,1000)}k" }
+            let out = "  ← ${b.text.lines().len()} lines, $chars chars"
+            let text = std.text.trim_end(b.text)
+            let body = if full { text.clone() } else { preview(text) }
+            if !body.is_empty() { out.push("\n${indent_lines(body,"    ")}") }
+            move out
+        },
+        "image" => "  [image ${pick(b.name,"?")} ${size_label(b.bytes)}]",
+        _ => {
+            let head = if t.role=="event" || b.text.is_empty() { "· ${t.kind}" } else { "·" }
+            if full {
+                if !b.text.is_empty() { head.push(": ${b.text}") }
+                return "$head\n${indent_lines(pretty(json(b.data)),"    ")}"
+            }
+            let value = if b.text.is_empty() { compact(b.data,true) } else { b.text.clone() }
+            "$head: ${snippet(value,200)}"
+        },
+    }
+}
+priv fn render_turn(o: Options, t: Turn, start: str, note: str, spawns: Map<str,str>) -> str needs { Host } {
+    let out = "## [${t.idx}] ${t.role}"
+    if t.role=="tool" {
+        for b in t.blocks {
+            if b.tag != "tool_result" { continue }
+            out.push(" · ${pick(b.name,"?")}")
+            if !b.status.is_empty() { out.push(" · ${b.status}") }
+            break
+        }
+    }
+    if t.ts != 0 {
+        let when = local(t.ts)
+        if when.len()==19 && when.starts_with(start) { out.push(" · ${when[11..]}") } else { out.push(" · $when") }
+    }
+    if !note.is_empty() { out.push(" · $note") }
+    for b in t.blocks {
+        if has(o,"chat") && b.tag != "text" { continue }
+        if opt(o,"tools")=="none" && b.tag=="tool_call" { continue }
+        out.push("\n${display_block(o,t,b,spawns)}")
+    }
+    out.push("\n")
+    move out
+}
+priv fn turn_json(t: Turn) -> str needs { Host } {
+    let blocks_json: Vec<str> = []
+    for b in t.blocks {
+        let parts: Vec<str> = [pair("type",json(b.tag))]
+        match b.tag {
+            "tool_call" | "tool_result" => {
+                parts.push(pair("id",nullable(b.id)))
+                parts.push(pair("name",nullable(b.name)))
+                if b.tag=="tool_call" { parts.push(pair("args",json(b.data))) }
+                else {
+                    parts.push(pair("ok",if b.status.is_empty() { "null" } else { json(b.status=="ok") }))
+                    parts.push(pair("text",json(b.text)))
+                }
+            },
+            "event" => { parts.push(pair("summary",json(b.text))); parts.push(pair("payload",json(b.data))) },
+            "image" => { parts.push(pair("mime",nullable(b.name))); parts.push(pair("bytes",json(b.bytes))) },
+            _ => parts.push(pair("text",json(b.text))),
+        }
+        blocks_json.push(obj(parts))
+    }
+    let fields: Vec<str> = [pair("idx",json(t.idx)),pair("kind",json(t.kind)),pair("role",json(t.role)),pair("ts",timestamp_json(t.ts)),pair("blocks",arr(blocks_json))]
+    if !t.node.is_empty() { fields.push(pair("node",obj([pair("id",json(t.node)),pair("parent",nullable(t.parent))]))) }
+    if t.aux { fields.push(pair("aux","true")) }
+    obj(fields)
+}
+priv fn header(o: Options, c: Catalog, m: Meta) -> str needs { Host } {
+    let id = uid(m)
+    let out = "# $id · ${folder(o,m)}"
+    if !m.git.is_empty() { out.push(" · ${m.git}") }
+    out.push("\n# ${span(m)} · ${m.prompts} prompts · ${m.count} records")
+    if !m.model.is_empty() { out.push(" · model ${m.model}") }
+    if !m.title.is_empty() { out.push("\n# title \"${m.title}\" (${m.source})") }
+    out.push("\n# file ${tilde(o,m.path)}\n")
+    if !m.parent.is_empty() { out.push("# ${pick(m.child,"child")} of ${parent_uid(m)}\n") }
+    if !m.fork.is_empty() { out.push("# forked from ${fork_id(c,m)}\n") }
+    let children = kids(c,m)
+    if !children.is_empty() {
+        out.push("# children (${children.len()}):\n")
+        for j in 0..std.num.min(children.len(),10) {
+            let k = c.entries[children[j]]
+            out.push("#   ${uid(k)} (${pick(k.child,"child")}")
+            if !k.title.is_empty() { out.push(": \"${cut(k.title,80)}\"") }
+            out.push(")\n")
+        }
+        if children.len()>10 { out.push("#   … +${children.len()-10} more: codeagentlog ls --all --children --json\n") }
+    }
+    if !m.continued.is_empty() { out.push("# continued in ${m.agent}:${m.continued}\n") }
+    if has(o,"db") { out.push("# from Cursor's database (record numbers differ from the transcript)\n") }
+    else if m.agent=="cursor" { out.push("# timestamps, thinking, tool results: codeagentlog show $id --db\n") }
+    out.push("\n")
+    move out
+}
+priv fn show_session(o: Options, c: Catalog, s: Session) -> str needs { Host } fails { Problem } {
+    let m = s.meta
+    let id = uid(m)
+    let all = has(o,"all-branches")
+    let b = branches(s,opt(o,"branch"),all)?
+    let w = window(opt(o,"turns"))?
+    let spawns: Map<str,str> = Map.new()
+    for i in kids(c,m) {
+        let k = c.entries[i]
+        if !k.spawn.is_empty() { let _ = spawns.insert(k.spawn.clone(),uid(k)) }
+    }
+    let selected: Vec<u64> = []
+    for t in s.turns {
+        if visible(b,t) && t.idx>=w.lo && t.idx<=w.hi && keep(o,t) { selected.push(t.idx-1) }
+    }
+    let first = sub(selected.len(),num(o,"tail",selected.len()))
+    let budget = num(o,"max-chars",20000)
+    if budget==0 { budget = std.u64.MAX }
+    let start = day(m.start)
+    let out = header(o,c,m)
+    let turns: Vec<str> = []
+    let used: u64 = 0
+    let prev = ""
+    let next = ""
+    for i in first..selected.len() {
+        let t = s.turns[selected[i]]
+        let note = ""
+        if all && !t.parent.is_empty() && prev != t.parent { note = "branches from [${b.positions.lookup(t.parent) ?? 0}]" }
+        if !t.node.is_empty() { prev = t.node.clone() }
+        let text = render_turn(o,t,start,note,spawns)
+        let n = std.text.char_count(text)
+        let room = sub(budget,used)
+        if n > budget && (used==0 || room>=500) {
+            let flags = follow(o,"thinking,db,branch,all-branches,events")
+            text = "${cut(text,room)}\n  … ${n-room} chars omitted; full: codeagentlog show ${quote(id)} --turns ${t.idx} --tools full --max-chars 0$flags\n"
+        } else if used>0 && n>room {
+            let end = if w.hi==std.u64.MAX { "" } else { "${w.hi}" }
+            let flags = follow(o,"role,tools,chat,thinking,events,all-branches,db,branch,max-chars")
+            next = "codeagentlog show ${quote(id)} --turns ${t.idx}..$end$flags"
+            out.push("\n-- truncated at $budget chars (record ${t.idx}/${m.count}). next: $next\n")
+            break
+        }
+        used += std.text.char_count(text)
+        if o.machine { turns.push(turn_json(t)) } else { out.push(text); out.push("\n") }
+    }
+    if o.machine {
+        let session = if c.paths.lookup(m.path) is .Some(i) { session_json(c,c.entries[i],false) } else { "null" }
+        return obj([pair("session",session),pair("meta",session_json(c,m,true)),pair("turns",arr(turns)),pair("next",nullable(next))])
+    }
+    if first==selected.len() { out.push("(no records in this selection)\n") }
+    if !b.leaves.is_empty() && !all {
+        let tips: Vec<str> = []
+        for j in 0..std.num.min(5,b.leaves.len()) { tips.push("--branch ${b.leaves[b.leaves.len()-1-j]}") }
+        out.push("-- ${b.leaves.len()} other branches: ${std.text.join(tips," ")} | --all-branches\n")
+    }
+    move out
+}

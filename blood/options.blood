@@ -1,0 +1,151 @@
+namespace codeagentlog
+
+priv const AGENTS: str = "pi,claude,codex,cursor"
+priv const HELP: str = r#"codeagentlog — offline coding-agent history
+
+  ls [PATH]        [--prompts N] [--recent N] [--group agent|folder|none] [--children]
+  tree [PATH]      [--depth N]
+  show ID          [--turns A..B|N|N~K | --tail N] [--role LIST] [--chat]
+                   [--tools none|brief|full] [--thinking] [--events] [--max-chars N]
+  grep TEXT [PATH] [-i] [--regex] [--role LIST] [--context N] [--events]
+  export ID        [--format atif] [-o FILE] [--no-subagents]
+  path ID          Print the transcript path
+  doctor           Check log directories, parse errors and skills
+  setup            [--remove] [--yes] Install or remove the agent skill
+  guide            Print instructions for agents
+
+ID: agent:prefix, unique prefix, file path, or @last[:agent]
+show/export: --branch ID | --all-branches | --db (Cursor)
+ls/grep: --here | --under | --near | --all, --limit N
+ls/grep/tree: --since 12h|3d|2w|YYYY-MM-DD, --agent pi,claude,codex,cursor
+Global: --json --root AGENT=PATH --no-cache --color auto|always|never --no-pager
+"#
+priv struct Options {
+    cmd: str = "", args: Vec<str> = [], opts: Map<str,str> = Map.new()
+    roots: Map<str,str> = Map.new(), agents: Vec<str> = [], home: str, dir: str
+    base: str = "", since: i64 = 0, cache: str, db: str, current: str = "", running: str = ""
+    color: bool = false, machine: bool = false
+}
+priv fn env(key: str) -> str needs { std.sys.Env } { std.sys.Env.var(key) ?? "" }
+priv fn opt(o: Options, k: str) -> str { o.opts.lookup(k) ?? "" }
+priv fn has(o: Options, k: str) -> bool { o.opts.contains(k) }
+priv fn num(o: Options, k: str, fallback: u64) -> u64 { std.num.parse_u64(opt(o,k)) ?? fallback }
+priv fn arg(o: Options) -> str { at(o.args,0) }
+priv fn root(o: Options, name: str) -> str { o.roots.lookup(name) ?? "" }
+priv fn tilde(o: Options, s: str) -> str {
+    if s == o.home { return "~" }
+    if s.starts_with("${o.home}/") { return "~${s[o.home.len()..]}" }
+    s.clone()
+}
+priv fn quote(s: str) -> str {
+    for c in s.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c == '/' || c == ':' || c == '.' || c == '-' || c == '_' || c == '@' { continue }
+        return "'${s.replace("'","'\\''")}'"
+    }
+    if s.is_empty() { "''" } else { s.clone() }
+}
+priv fn follow(o: Options, names: str) -> str {
+    let s = ""
+    for name in names.split(",") {
+        if !has(o,name) { continue }
+        s.push(" --$name")
+        if !opt(o,name).is_empty() { s.push(" ${quote(opt(o,name))}") }
+    }
+    move s
+}
+priv fn threshold(s: str) -> i64 needs { Host, Dates } fails { Problem } {
+    if s.is_empty() { return 0 }
+    if s.len() == 10 && s.contains("-") && Dates.parse(s) != 0 { return Dates.parse(s) }
+    for unit in ["s","min","m","h","d","w","mo","y"] {
+        if !s.ends_with(unit) { continue }
+        let n = std.num.parse_i64(std.text.strip_suffix(s,unit) ?? "") ?? -1
+        if n < 0 || n > 10000000 { break }
+        let mul: i64 = match unit { "s" => 1, "m" | "min" => 60, "h" => 3600, "d" => 86400, "w" => 604800, "mo" => 2592000, _ => 31536000 }
+        return Host.now() - n*mul*1000
+    }
+    fail Problem { msg: "invalid --since $s" }
+}
+priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fails { Problem } {
+    let home = env("HOME")
+    let dir = canonical(".")
+    let cache = pick(env("XDG_CACHE_HOME"),"$home/.cache")
+    let db = if std.sys.Env.var("CODEAGENTLOG_CURSOR_DB").is_some() { env("CODEAGENTLOG_CURSOR_DB") } else {
+        if Host.macos()==0 { "$home/.config/Cursor/User/globalStorage/state.vscdb" }
+        else { "$home/Library/Application Support/Cursor/User/globalStorage/state.vscdb" }
+    }
+    let o = Options { home: home.clone(), dir: dir.clone(), cache: "$cache/codeagentlog/meta.sqlite", db: db.clone() }
+    let _ = o.roots.insert("pi",pick(env("PI_CODING_AGENT_DIR"),"$home/.pi/agent"))
+    let _ = o.roots.insert("claude",pick(env("CLAUDE_CONFIG_DIR"),"$home/.claude"))
+    let _ = o.roots.insert("codex",pick(env("CODEX_HOME"),"$home/.codex"))
+    let _ = o.roots.insert("cursor","$home/.cursor")
+    let i: u64 = 0
+    let literal = false
+    while i < argv.len() {
+        let a = argv[i].clone()
+        i += 1
+        if !literal && a == "--" { literal = true; continue }
+        if literal || !a.starts_with("-") {
+            if o.cmd.is_empty() { o.cmd = a.clone() } else { o.args.push(a.clone()) }
+            continue
+        }
+        let parts = std.text.splitn(a,"=",2)
+        let key = match parts[0] {
+            "-o" => "output", "-i" => "ignore-case", "-h" => "help", "-V" => "version",
+            _ => std.text.strip_prefix(parts[0],"--") ?? a.clone(),
+        }
+        let v = ""
+        let numbers = "prompts,recent,depth,limit,tail,max-chars,context"
+        if one_of(key,numbers) || one_of(key,"root,agent,role,group,since,turns,tools,branch,format,output,color") {
+            if parts.len() > 1 { v = parts[1].clone() } else { v = at(argv,i); i += 1 }
+            if v.is_empty() { fail Problem { msg: "--$key needs a value" } }
+            if one_of(key,numbers) && (std.num.parse_u64(v) ?? std.u64.MAX) > 1000000000000 { fail Problem { msg: "invalid --$key" } }
+        } else if !one_of(key,"json,no-cache,no-pager,all,here,under,near,children,chat,thinking,events,all-branches,db,ignore-case,regex,no-subagents,yes,remove,help,version") || parts.len() != 1 {
+            fail Problem { msg: "unknown option $a" }
+        }
+        if key == "root" {
+            let r = std.text.splitn(v,"=",2)
+            if !one_of(r[0],AGENTS) || at(r,1).is_empty() { fail Problem { msg: "--root expects AGENT=PATH" } }
+            let _ = o.roots.insert(r[0].clone(),r[1].clone())
+        } else {
+            if one_of(key,"agent,role") && has(o,key) { v = "${opt(o,key)},$v" }
+            let _ = o.opts.insert(key.clone(),v.clone())
+        }
+    }
+    if has(o,"help") || argv.is_empty() { o.cmd = "help"; return move o }
+    if has(o,"version") { o.cmd = "version"; return move o }
+    if !one_of(o.cmd,"show,path,export,ls,grep,tree,setup,guide,doctor") { fail Problem { msg: "unknown command ${o.cmd}; see --help" } }
+    let min: u64 = if one_of(o.cmd,"show,path,export,grep") { 1 } else { 0 }
+    let max = if one_of(o.cmd,"ls,tree,grep") { min+1 } else { min }
+    if o.args.len() < min || o.args.len() > max { fail Problem { msg: "wrong number of arguments for ${o.cmd}; see --help" } }
+    for group in ["here,under,near,all","branch,all-branches,db","tail,turns"] {
+        let used = false
+        for k in group.split(",") {
+            if has(o,k) { if used { fail Problem { msg: "conflicting options: $group" } }; used = true }
+        }
+    }
+    if !one_of(opt(o,"tools"),",brief,none,full") || !one_of(opt(o,"group"),",agent,folder,none") || !one_of(opt(o,"color"),",always,never,auto") || !one_of(opt(o,"format"),",atif") { fail Problem { msg: "invalid option value; see --help" } }
+    if has(o,"role") {
+        for role in opt(o,"role").split(",") {
+            if !one_of(role,"user,assistant,tool,system,developer,bash,event") && !role.starts_with("custom:") { fail Problem { msg: "unknown role $role" } }
+        }
+    }
+    o.agents = pick(opt(o,"agent"),AGENTS).split(",")
+    for agent in o.agents { if !one_of(agent,AGENTS) { fail Problem { msg: "unknown agent $agent" } } }
+    o.since = threshold(opt(o,"since"))?
+    let path = if o.cmd == "grep" { at(o.args,1) } else if one_of(o.cmd,"ls,tree") { arg(o) } else { "" }
+    let base = pick(path,if o.cmd == "tree" { home.clone() } else { dir.clone() })
+    o.base = canonical(if base.starts_with("/") { base.clone() } else { "$dir/$base" })
+    let ids = ["PI_SESSION_ID","CLAUDE_CODE_SESSION_ID","CODEX_THREAD_ID","CURSOR_CONVERSATION_ID"]
+    let markers = ["PI_CODING_AGENT","CLAUDECODE","CODEX_SANDBOX","CURSOR_AGENT"]
+    let agents = AGENTS.split(",")
+    for j in 0..4u64 {
+        if !env(ids[j]).is_empty() && o.current.is_empty() { o.current = "${agents[j]}:${env(ids[j])}" }
+        if !env(markers[j]).is_empty() && o.running.is_empty() { o.running = agents[j].clone() }
+    }
+    if o.current.is_empty() { o.current = env("PI_SESSION_FILE") }
+    if o.running.is_empty() && !env("CODEX_CI").is_empty() { o.running = "codex" }
+    o.machine = has(o,"json")
+    o.color = !o.machine && (opt(o,"color") == "always" || (opt(o,"color") != "never" && env("NO_COLOR").is_empty() && (Host.tty(1) != 0 || !env("FORCE_COLOR").is_empty())))
+    move o
+}

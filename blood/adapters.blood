@@ -1,0 +1,287 @@
+namespace codeagentlog
+
+priv fn content(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_null() { return "" }
+    if !v.is_array() { return pick(val(v,"text"),json(v)) }
+    let parts: Vec<str> = []
+    for b in list(v) {
+        let s = b.as_str() ?? val(b,"text")
+        if !s.is_empty() { parts.push(s.clone()) }
+    }
+    std.text.join(parts,"\n")
+}
+priv fn title(mut m: Meta, s: str, source: str) {
+    if s.is_empty() { return }
+    let order = ["first-user","user-message","description","summary","ai-title","custom-title","session_info","thread_name","cursor-db"]
+    for k in order {
+        if k == m.source { break }
+        if k == source { if !m.source.is_empty() { return } }
+    }
+    m.title = s.clone()
+    m.source = source.clone()
+}
+priv fn cwd(mut m: Meta, dir: str) {
+    if !dir.is_empty() && !m.cwds.contains(dir) { m.cwds.push(dir.clone()) }
+}
+priv fn unknown(mut m: Meta, kind: str) {
+    let n = m.unknown.lookup(kind) ?? 0
+    let _ = m.unknown.insert(kind.clone(),n+1)
+}
+priv fn event(mut t: Turn, summary: str, data: std.json.Value) {
+    t.blocks.push(Block { tag: "event", text: summary.clone(), data: data.clone() })
+}
+priv fn add_text(mut t: Turn, s: str) { t.blocks.push(Block { tag: "text", text: s.clone() }) }
+priv fn thinking(mut t: Turn, s: str) { t.blocks.push(Block { tag: "thinking", text: s.clone() }) }
+priv fn call(mut t: Turn, mut p: Parser, id: str, name: str, args: std.json.Value) {
+    if !id.is_empty() { let _ = p.names.insert(id.clone(),name.clone()) }
+    t.blocks.push(Block { tag: "tool_call", name: pick(name,"?"), id: id.clone(), data: args.clone() })
+}
+priv struct Tool { id: str = "", name: str }
+priv fn result_block(mut t: Turn, tool: Tool, text: str, status: str) {
+    t.role = "tool"
+    t.blocks.push(Block { tag: "tool_result", name: tool.name.clone(), id: tool.id.clone(), text: text.clone(), status: status.clone() })
+}
+priv fn status(v: std.json.Value) -> str {
+    let .Some(e) = v.as_bool() else { return "" }
+    if e { "error" } else { "ok" }
+}
+priv fn images(mut t: Turn, v: std.json.Value) {
+    for item in list(v) {
+        if one_of(val(item,"type"),"input_image,image") { image_block(mut t,item) }
+    }
+}
+priv fn image_block(mut t: Turn, b: std.json.Value) {
+    let src = field(b,"source")
+    let mime = pick(val(b,"mimeType"),val(src,"media_type"))
+    let data = pick(val(b,"data"),val(src,"data"))
+    if (try std.text.split_once(val(b,"image_url"),",")) is .Ok(url) {
+        mime = at(url.before.split(";"),0).replace("data:","")
+        data = url.after.clone()
+    }
+    let padding: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+    t.blocks.push(Block { tag: "image", name: move mime, bytes: sub(data.len()*3/4,padding) })
+}
+priv fn blocks(mut t: Turn, mut p: Parser, v: std.json.Value) {
+    if !v.is_array() {
+        if !v.is_null() { add_text(mut t, content(v)) }
+        return
+    }
+    for b in list(v) {
+        let kind = val(b,"type")
+        match kind {
+            "text" | "input_text" | "output_text" => add_text(mut t,val(b,"text")),
+            "thinking" | "redacted_thinking" | "encrypted_content" => thinking(mut t,val(b,"thinking")),
+            "toolCall" | "tool_use" | "server_tool_use" => {
+                let args = field(b,if kind == "toolCall" { "arguments" } else { "input" })
+                let name = val(b,"name")
+                if !p.slug.is_empty() { evidence(mut p,args) }
+                call(mut t,mut p,val(b,"id"),name,args)
+            },
+            "tool_result" => {
+                let id = val(b,"tool_use_id")
+                let inner = field(b,"content")
+                let tool = Tool { id:id.clone(), name:p.names.lookup(id) ?? "" }
+                result_block(mut t,tool,content(inner),status(field(b,"is_error")))
+                images(mut t,inner)
+            },
+            "input_image" | "image" => image_block(mut t,b),
+            _ => event(mut t,"content block $kind",b),
+        }
+    }
+}
+priv fn pi_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
+    let ty = t.kind.clone()
+    if ty != "session" { t.node = val(v,"id"); t.parent = val(v,"parentId") }
+    match ty {
+        "session" => {
+            m.id = val(v,"id")
+            cwd(mut m,val(v,"cwd"))
+            m.fork = val(v,"parentSession")
+            let version = field(v,"version")
+            event(mut t,"pi session v$version",v)
+        },
+        "model_change" => {
+            m.model = val(v,"modelId")
+            event(mut t,"${val(v,"provider")}/${m.model}",v)
+        },
+        "session_info" => {
+            let s = val(v,"name")
+            title(mut m,s,"session_info")
+            if s.starts_with("subagent-") {
+                let parts = s.split("-")
+                if parts.len() >= 8 { m.child = std.text.join(parts.slice(1,parts.len()-6),"-") }
+            }
+            event(mut t,s,v)
+        },
+        "compaction" => event(mut t,snippet(val(v,"summary"),200),v),
+        "custom_message" => {
+            t.role = "custom:${val(v,"customType")}"
+            blocks(mut t,mut p,field(v,"content"))
+        },
+        "message" => {
+            let msg = field(v,"message")
+            let role = val(msg,"role")
+            let ts = stamp(field(msg,"timestamp"))
+            if ts != 0 { t.ts = ts }
+            t.kind = "message/$role"
+            let body = field(msg,"content")
+            match role {
+                "user" | "system" | "assistant" => {
+                    t.role = role.clone()
+                    if !val(msg,"model").is_empty() { m.model = val(msg,"model") }
+                    blocks(mut t,mut p,body)
+                },
+                "toolResult" => {
+                    let tool = Tool { id:val(msg,"toolCallId"), name:val(msg,"toolName") }
+                    result_block(mut t,tool,content(body),status(field(msg,"isError")))
+                    images(mut t,body)
+                },
+                "bashExecution" => {
+                    let cmd = obj([pair("command",json(val(msg,"command")))])
+                    call(mut t,mut p,"","bash",std.json.Value.parse(cmd) ?? .Null)
+                    let ok = field(msg,"exitCode").as_i64() == .Some(0) && !flag(msg,"cancelled")
+                    result_block(mut t,Tool { name:"bash" },val(msg,"output"),if ok { "ok" } else { "error" })
+                    t.role = "bash"
+                },
+                _ => { unknown(mut m,t.kind); event(mut t,"",msg) },
+            }
+        },
+        _ => {
+            if !one_of(ty,"thinking_level_change,custom,context_edit,usage,label,branch_summary") { unknown(mut m,ty) }
+            event(mut t,"",v)
+        },
+    }
+}
+priv fn claude_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
+    cwd(mut m,val(v,"cwd"))
+    if !val(v,"gitBranch").is_empty() { m.git = val(v,"gitBranch") }
+    let ty = t.kind.clone()
+    match ty {
+        "user" | "assistant" => {
+            let msg = field(v,"message")
+            let model = val(msg,"model")
+            if !model.is_empty() && !model.starts_with("<") { m.model = model.clone() }
+            t.role = ty.clone()
+            blocks(mut t,mut p,field(msg,"content"))
+            if t.role == "tool" { t.kind = "user/tool_result" }
+        },
+        "system" => {
+            t.role = "system"
+            t.kind = "system/${val(v,"subtype")}"
+            if field(v,"content").is_null() { event(mut t,"",v) } else { add_text(mut t,content(field(v,"content"))) }
+        },
+        "attachment" => {
+            let a = val(field(v,"attachment"),"type")
+            let rendered = field(v,"rendered")
+            let parts: Vec<str> = []
+            for r in list(rendered) { parts.push(content(field(r,"content"))) }
+            let s = rendered.as_str() ?? std.text.join(parts,"\n")
+            event(mut t,"$a: ${snippet(s,200)}",v)
+        },
+        "ai-title" | "custom-title" | "summary" => {
+            let s = val(v,ty.replace("-title","Title"))
+            title(mut m,s,ty)
+            event(mut t,s,v)
+        },
+        "continued-in" => {
+            m.continued = val(v,"continuedInSessionId")
+            event(mut t,"continued in claude:${m.continued}",v)
+        },
+        _ => {
+            if !one_of(ty,"last-prompt,mode,permission-mode,atis-latch,file-history-snapshot,file-history-delta,queue-operation,agent-name,cost-state,pr-link,agent-setting,tag") { unknown(mut m,ty) }
+            event(mut t,"",v)
+        },
+    }
+}
+priv fn codex_item(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
+    let ty = val(v,"type")
+    t.kind = "response_item/$ty"
+    t.role = "assistant"
+    let id = val(v,"call_id")
+    match ty {
+        "message" | "agent_message" => {
+            if ty == "message" { t.role = val(v,"role") }
+            else { add_text(mut t,"${val(v,"author")} → ${val(v,"recipient")}") }
+            blocks(mut t,mut p,field(v,"content"))
+        },
+        "reasoning" => {
+            let a = content(field(v,"summary"))
+            let b = content(field(v,"content"))
+            thinking(mut t,"$a\n$b".trim())
+        },
+        "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" | "tool_search_call" => {
+            let name = pick(val(v,"name"),std.text.strip_suffix(ty,"_call") ?? ty.clone())
+            let ns = val(v,"namespace")
+            let args = match ty {
+                "function_call" => embedded(field(v,"arguments")),
+                "custom_tool_call" => field(v,"input"),
+                _ => v.get("action") ?? field(v,"arguments"),
+            }
+            call(mut t,mut p,id,if ns.is_empty() { name.clone() } else { "$ns.$name" },args)
+        },
+        "function_call_output" | "custom_tool_call_output" | "tool_search_output" | "local_shell_call_output" => {
+            let out = v.get("output") ?? field(v,"tools")
+            let parsed = embedded(out)
+            let code = field(field(parsed,"metadata"),"exit_code").as_i64()
+            let state = if code.is_none() { "" } else if code == .Some(0) { "ok" } else { "error" }
+            let text = field(parsed,"output").as_str() ?? content(out)
+            result_block(mut t,Tool { id:id.clone(), name:p.names.lookup(id) ?? "" },text,state)
+            images(mut t,out)
+        },
+        _ => {
+            t.role = "event"
+            if ty != "compaction" { unknown(mut m,t.kind) }
+            event(mut t,"",v)
+        },
+    }
+}
+priv fn codex_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
+    let ty = t.kind.clone()
+    let data = v.get("payload") ?? v.clone()
+    match ty {
+        "session_meta" | "" => {
+            let src = field(data,"source")
+            if !p.seen {
+                p.seen = true
+                m.id = val(data,"id")
+                cwd(mut m,val(data,"cwd"))
+                m.git = val(field(data,"git"),"branch")
+                let child = field(src,"subagent")
+                if !child.is_null() { m.child = child.as_str() ?? pick(val(child,"other"),"subagent") }
+                m.parent = pick(val(data,"parent_thread_id"),val(field(child,"thread_spawn"),"parent_thread_id"))
+            }
+            let origin = pick(val(data,"originator"),"?")
+            let version = pick(val(data,"cli_version"),"?")
+            let source = src.as_str() ?? json(src)
+            t.kind = "session_meta"
+            event(mut t,"$origin · source ${snippet(source,120)} · cli $version",data)
+        },
+        "turn_context" => {
+            let dir = val(data,"cwd")
+            cwd(mut m,dir)
+            let model = val(data,"model")
+            if !model.is_empty() { m.model = model.clone() }
+            event(mut t,"$model · $dir",data)
+        },
+        "event_msg" => {
+            t.aux = true
+            let kind = val(data,"type")
+            t.kind = "event_msg/$kind"
+            let summary = snippet(val(data,"message"),200)
+            if kind == "item_completed" {
+                let item = field(data,"item")
+                let tag = val(item,"type")
+                let text = pick(content(field(item,"content")),val(item,"command"))
+                if tag == "UserMessage" && m.title.is_empty() { title(mut m,snippet(text,120),"user-message") }
+                summary = "$tag: ${snippet(text,200)}"
+            }
+            event(mut t,summary,data)
+        },
+        "response_item" | "message" | "reasoning" | "function_call" | "function_call_output" | "local_shell_call" => codex_item(mut m,mut t,mut p,data),
+        _ => {
+            if !one_of(ty,"compacted,world_state,token_usage_record,inter_agent_communication_metadata,realtime_item") { unknown(mut m,ty) }
+            event(mut t,snippet(val(data,"message"),200),data)
+        },
+    }
+}

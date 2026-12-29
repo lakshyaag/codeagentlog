@@ -1,0 +1,48 @@
+namespace codeagentlog
+
+test "UTF-8 clipping counts characters" {
+    assert cut("a😀ßb",3) == "a😀ß"
+    assert cut("abc",0) == ""
+}
+test "split assistant blocks share a record" {
+    provide { Host, Dates } {
+        let p = Parser {}
+        let s = Session { meta: Meta { agent: "claude", path: "x.jsonl" } }
+        let v = std.json.Value.parse(r#"{"type":"assistant","message":{"id":"m","content":"hello"}}"#)?
+        record(mut s,mut p,v)
+        record(mut s,mut p,v)
+        assert s.turns.len()==1 && s.turns[0].blocks.len()==2
+    }
+}
+
+test "parent cycles terminate and prefix collisions do not pick a random branch" {
+    let s = Session { meta:Meta { agent:"pi", path:"example.jsonl" }, turns:[
+        Turn { kind:"message", idx:1, node:"a1", parent:"a2" },
+        Turn { kind:"message", idx:2, node:"a2", parent:"a1" },
+        Turn { kind:"message", idx:3, node:"a3", parent:"a1" },
+    ] }
+    let path = branches(s,"",false)?
+    assert path.active.len()==3
+    assert (try branches(s,"a",false)).is_err()
+    assert branches(s,"a2",false)?.active.len()==2
+}
+
+test "ranges stay inclusive and never wrap below zero" {
+    let w = window("1~5")?
+    assert w.lo==0 && w.hi==6
+    assert window("..4")?.hi==4
+    assert window("7..")?.lo==7
+    assert (try window("4..1")).is_err()
+}
+
+test "a literal search does not treat regex punctuation as syntax" {
+    let o = Options { home:"/",dir:"/",cache:"",db:"",args:["a.b[1]"] }
+    let re = regex.Matcher.compile(pattern(o),regex.CompileOptions {})?
+    assert regex.find(re,"a.b[1]").is_some()
+    assert regex.find(re,"acb1").is_none()
+}
+
+test "component boundaries distinguish sibling folders sharing a prefix" {
+    assert under("/repo/sub","/repo")
+    assert !under("/repo-other","/repo")
+}

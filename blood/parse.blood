@@ -1,0 +1,121 @@
+namespace codeagentlog
+
+priv fn finalize(mut s: Session, mtime: i64) {
+    let m = s.meta.clone()
+    m.start = 0
+    m.end = 0
+    m.prompts = 0
+    m.first = []
+    m.last = []
+    m.count = s.turns.len()
+    for t in s.turns {
+        if t.ts != 0 {
+            if m.start == 0 || t.ts < m.start { m.start = t.ts }
+            if t.ts > m.end { m.end = t.ts }
+        }
+        if t.role != "user" || t.aux { continue }
+        let parts: Vec<str> = []
+        for b in t.blocks { if b.tag == "text" { parts.push(b.text.clone()) } }
+        let text = std.text.join(parts," ")
+        if m.title.is_empty() { title(mut m,snippet(text,120),"first-user") }
+        let prompt = snippet(text,200)
+        if m.prompts < 10 { m.first.push(prompt.clone()) }
+        if m.last.len() == 10 { m.last = m.last.slice(1,10) }
+        m.last.push(move prompt)
+        m.prompts += 1
+    }
+    if m.start == 0 { m.start = mtime }
+    if m.end == 0 { m.end = mtime }
+    if m.id.is_empty() { m.id = leaf(m.path).replace(".jsonl","") }
+    s.meta = move m
+}
+priv fn record(mut s: Session, mut p: Parser, v: std.json.Value) needs { Dates } {
+    let t = Turn { kind: val(v,"type"), ts: stamp(field(v,"timestamp")), idx: s.turns.len()+1 }
+    let agent = s.meta.agent.clone()
+    match agent {
+        "pi" => pi_record(mut s.meta,mut t,mut p,v),
+        "claude" => {
+            claude_record(mut s.meta,mut t,mut p,v)
+            if t.role == "assistant" {
+                let id = val(field(v,"message"),"id")
+                if !id.is_empty() {
+                    if p.messages.lookup(id) is .Some(pos) {
+                        for b in t.blocks { s.turns[pos].blocks.push(b.clone()) }
+                        return
+                    }
+                    let _ = p.messages.insert(id.clone(),s.turns.len())
+                }
+            }
+        },
+        "codex" => codex_record(mut s.meta,mut t,mut p,v),
+        _ => cursor_record(mut s.meta,mut t,mut p,v),
+    }
+    s.turns.push(move t)
+}
+priv fn sniff(v: std.json.Value) -> str {
+    match val(v,"type") {
+        "session" => "pi",
+        "session_meta" | "response_item" | "event_msg" | "turn_context" => "codex",
+        "turn_ended" => "cursor",
+        _ => if val(v,"role").is_empty() { "claude" } else { "cursor" },
+    }
+}
+priv fn parse_log(agent: str, path: str, mtime: i64, metadata_only: bool) -> Session needs { Dates, std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Problem { msg: "cannot read $path" } }
+    let s = Session { meta: Meta { agent: agent.clone(), path: path.clone() } }
+    let p = Parser {}
+    if path.contains("/agent-transcripts/") {
+        p.slug = leaf(at(path.split("/agent-transcripts/"),0))
+    }
+    if leaf(parent_dir(path)) == "subagents" {
+        let parent = leaf(parent_dir(parent_dir(path)))
+        let stem = leaf(path).replace(".jsonl","")
+        let child = std.text.strip_prefix(stem,"agent-") ?? stem.clone()
+        s.meta.id = "$parent/$child"
+        s.meta.parent = parent.clone()
+        s.meta.child = "subagent"
+        if agent == "claude" {
+            let raw = std.sys.Fs.read_text(path.replace(".jsonl",".meta.json")) ?? ""
+            let info = std.json.Value.parse(raw) ?? .Null
+            s.meta.child = pick(val(info,"agentType"),"subagent")
+            s.meta.spawn = val(info,"toolUseId")
+            title(mut s.meta,val(info,"description"),"description")
+        }
+    }
+    // Split bytes, not strings: invalid UTF-8 in one line must not lose its neighbours.
+    let start: u64 = 0
+    let pending = false
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes,start,bytes.len(),10)
+        let line = bytes.view_of()[start..end]
+        start = end+1
+        if std.bytes.trim_ascii(line).len == 0 { continue }
+        if pending { s.meta.bad += 1 }
+        pending = false
+        let .Ok(v) = (try std.json.Value.parse_bytes(line)) else { pending = true; continue }
+        if s.meta.agent.is_empty() { s.meta.agent = sniff(v) }
+        record(mut s,mut p,v)
+        // Retain timestamps and merge positions, but not bulky tool results or images
+        // while building the metadata cache. Only user text contributes to prompts.
+        if metadata_only && !s.turns.is_empty() {
+            let i = s.turns.len()-1
+            if s.turns[i].role != "user" { s.turns[i].blocks = [] }
+        }
+    }
+    if s.meta.agent == "cursor" {
+        if !p.slug.is_empty() {
+            let found = probe("/",p.slug,0)
+            if !found.is_empty() { p.dirs = [found.clone()] }
+        }
+        for dir in p.dirs { cwd(mut s.meta,dir) }
+    }
+    finalize(mut s,mtime)
+    // Only plain Cursor transcripts lack reliable end times. Database bubbles
+    // carry their own timestamps and must not inherit a later transcript mtime.
+    if s.meta.agent == "cursor" && s.meta.end < mtime { s.meta.end = mtime }
+    move s
+}
+
+priv fn read_log(agent: str, path: str, mtime: i64) -> Session needs { Dates, std.sys.Fs } fails { Problem } {
+    parse_log(agent,path,mtime,false)?
+}

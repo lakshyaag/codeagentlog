@@ -1,0 +1,202 @@
+namespace codeagentlog
+
+priv struct Catalog {
+    entries: Vec<Meta> = [], ids: Map<str,u64> = Map.new(), paths: Map<str,u64> = Map.new()
+    children: Map<str,Vec<u64>> = Map.new(), current: str = "", failures: Vec<str> = []
+}
+priv fn discover(dir: str, agent: str, depth: u64, mut paths: Vec<str>) needs { std.sys.Fs } {
+    if depth > 12 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let path = std.path.join(dir,e.name)
+        if e.kind == .Dir {
+            if agent == "cursor" && ((depth == 1 && e.name != "agent-transcripts") || (depth == 3 && e.name != "subagents") || depth >= 4) { continue }
+            if agent == "claude" && depth > 3 { continue }
+            discover(path,agent,depth+1,mut paths)
+        } else if e.kind == .File && e.name.ends_with(".jsonl") {
+            if agent == "claude" && depth != 1 && !(leaf(dir) == "subagents" && e.name.starts_with("agent-")) { continue }
+            if agent == "cursor" && !(depth == 4 || (depth == 3 && e.name == "${leaf(dir)}.jsonl")) { continue }
+            paths.push(path.clone())
+        }
+    }
+}
+priv fn files(o: Options, agent: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = root(o,agent)
+    let paths: Vec<str> = []
+    if agent == "codex" { discover("$dir/archived_sessions",agent,0,mut paths) }
+    let folder = if agent == "pi" || agent == "codex" { "sessions" } else { "projects" }
+    discover("$dir/$folder",agent,0,mut paths)
+    paths.sort()
+    move paths
+}
+priv fn names_index(o: Options) -> Map<str,str> needs { std.sys.Fs } {
+    let names: Map<str,str> = Map.new()
+    let text = std.sys.Fs.read_text("${root(o,"codex")}/session_index.jsonl") ?? ""
+    for line in text.lines() {
+        let v = std.json.Value.parse(line) ?? .Null
+        let name = val(v,"thread_name")
+        if !name.is_empty() { let _ = names.insert(val(v,"id"),name.clone()) }
+    }
+    move names
+}
+priv fn cache_open(path: str) -> bool needs { Host, std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(parent_dir(path))).is_err() { return false }
+    if Host.open(path,0) == 0 { return false }
+    // Separate table: never interpret or migrate another implementation's cache.
+    if Host.sql("CREATE TABLE IF NOT EXISTS blood_v1 (path TEXT PRIMARY KEY, entry TEXT NOT NULL)","","") < 0 { Host.close(); return false }
+    true
+}
+priv fn file_time(path: str) -> i64 needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.stat(path)) else { return 0 }
+    info.modified.ns/1000000
+}
+priv struct Job { path: str, agent: str, key: str, mtime: i64 }
+
+priv fn scan(job: Job) -> Option<Meta> needs { Dates, std.sys.Fs } {
+    let .Ok(s) = (try parse_log(job.agent,job.path,job.mtime,true)) else { return .None }
+    .Some(s.meta.clone())
+}
+
+// Keep database access serial. Collect hits immediately, then parse only changed files.
+// Large files run one at a time to avoid multiplying peak memory by the core count.
+priv fn collect_metadata(o: Options, mut c: Catalog) needs { Host, Dates, std.sys.Fs, std.tasks.Tasks } {
+    let cache = !has(o,"no-cache") && cache_open(o.cache)
+    let jobs: Vec<Job> = []
+    let large: Vec<Job> = []
+    for agent in o.agents {
+        for path in files(o,agent) {
+            let .Ok(info) = (try std.sys.Fs.stat(path)) else { c.failures.push(path.clone()); continue }
+            let side = if agent == "claude" && leaf(parent_dir(path)) == "subagents" { file_time(path.replace(".jsonl",".meta.json")) } else { 0 }
+            let key = "$agent:${info.modified.ns}:${info.len}:$side:"
+            if cache {
+                let row = sql_text("SELECT entry FROM blood_v1 WHERE path=?1",path)
+                if row.starts_with(key) {
+                    if (try std.json.decode<Meta>(row[key.len()..])) is .Ok(m) {
+                        if m.path == path && m.agent == agent { c.entries.push(m.clone()); continue }
+                    }
+                }
+            }
+            let job = Job { path:path.clone(), agent:agent.clone(), key:key.clone(), mtime:info.modified.ns/1000000 }
+            if info.len>8388608 { large.push(move job) } else { jobs.push(move job) }
+        }
+    }
+    let parsed: Vec<Option<Meta>> = []
+    if jobs.len()>=8 {
+        parsed = std.tasks.par_map_dynamic(jobs.view_of(),1) { job => scan(job) }
+    } else {
+        for job in jobs { parsed.push(scan(job)) }
+    }
+    for job in large { parsed.push(scan(job)); jobs.push(job.clone()) }
+    let writing = cache && !jobs.is_empty() && Host.sql("BEGIN IMMEDIATE","","")==0
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        let .Some(m) = parsed[i] else { c.failures.push(job.path.clone()); continue }
+        if writing { let _ = Host.sql("INSERT OR REPLACE INTO blood_v1 VALUES (?1,?2)",job.path,"${job.key}${json(m)}") }
+        c.entries.push(m.clone())
+    }
+    if writing { let _ = Host.sql("COMMIT","","") }
+    if cache { Host.close() }
+}
+priv fn parent_uid(m: Meta) -> str { if m.parent.is_empty() { "" } else { "${m.agent}:${m.parent}" } }
+priv fn kids(c: Catalog, m: Meta) -> Vec<u64> { c.children.lookup(uid(m)) ?? [] }
+priv fn primary(m: Meta) -> str { at(m.cwds,0) }
+priv fn folder(o: Options, m: Meta) -> str { tilde(o,pick(primary(m),"(unknown cwd)")) }
+priv fn fork_id(c: Catalog, m: Meta) -> str {
+    if c.paths.lookup(m.fork) is .Some(i) { return uid(c.entries[i]) }
+    m.fork.clone()
+}
+priv fn catalog(o: Options) -> Catalog needs { Host, Dates, std.sys.Fs, std.tasks.Tasks } {
+    let c = Catalog {}
+    collect_metadata(o,mut c)
+    let index = if o.agents.contains("codex") { names_index(o) } else { Map.new() }
+    let canonical_dirs: Map<str,str> = Map.new()
+    for m in mut c.entries {
+        if m.agent=="codex" {
+            let name = index.lookup(m.id) ?? ""
+            title(mut m,name,"thread_name")
+        }
+        for dir in mut m.cwds {
+            if !canonical_dirs.contains(dir) { let _ = canonical_dirs.insert(dir.clone(),canonical(dir)) }
+            dir = canonical_dirs.lookup(dir) ?? dir.clone()
+        }
+    }
+    c.entries.sort_by { a,b => b.end.cmp(a.end) }
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        let id = uid(m)
+        let _ = c.paths.insert(m.path.clone(),i)
+        let _ = c.ids.insert(id.clone(),i)
+        if id == o.current || m.path == o.current || (!m.parent.is_empty() && "${m.agent}:${leaf(m.id)}" == o.current) { c.current = id.clone() }
+        if c.current.is_empty() && m.agent == o.running && m.parent.is_empty() && m.cwds.contains(o.dir) && m.end >= Host.now()-60000 { c.current = id.clone() }
+    }
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        let parent = parent_uid(m)
+        if !parent.is_empty() && c.ids.contains(parent) && parent != uid(m) {
+            let children = c.children.remove(parent) ?? []
+            children.push(i)
+            let _ = c.children.insert(parent.clone(),move children)
+        }
+    }
+    let parents = c.children.keys_view().to_vec()
+    for id in parents {
+        let children = c.children.remove(id) ?? []
+        children.sort_by_key { i => c.entries[i].start }
+        let _ = c.children.insert(id.clone(),move children)
+    }
+    move c
+}
+priv fn under(path: str, base: str) -> bool { path == base || (base == "/" && path.starts_with("/")) || path.starts_with("$base/") }
+priv fn in_scope(o: Options, m: Meta) -> bool {
+    if has(o,"all") { return true }
+    for d in m.cwds {
+        if d == o.base || (!has(o,"here") && under(d,o.base)) || (has(o,"near") && under(o.base,d)) { return true }
+    }
+    false
+}
+priv fn owner(c: Catalog, i: u64) -> u64 { c.ids.lookup(parent_uid(c.entries[i])) ?? i }
+priv fn resolve(o: Options, c: Catalog) -> Meta needs { Host, Dates, std.sys.Fs } fails { Problem } {
+    let query = arg(o)
+    if query.is_empty() { fail Problem { msg: "empty session id" } }
+    if query == "@last" || query.starts_with("@last:") {
+        let agent = at(query.split(":"),1)
+        for i in 0..c.entries.len() {
+            let m = c.entries[i]
+            if owner(c,i) != i || uid(m) == c.current || (!agent.is_empty() && agent != m.agent) { continue }
+            for d in m.cwds { if under(d,o.dir) { return m.clone() } }
+        }
+        fail Problem { msg: "no earlier session under ${o.dir}" }
+    }
+    if (std.sys.Fs.exists(query) ?? false) {
+        let path = canonical(query)
+        if c.paths.lookup(query) is .Some(i) { return c.entries[i].clone() }
+        if c.paths.lookup(path) is .Some(i) { return c.entries[i].clone() }
+        for m in c.entries { if canonical(m.path)==path { return m.clone() } }
+        if o.cmd != "path" { return read_log("",path,file_time(path))?.meta.clone() }
+    }
+    let parts = std.text.splitn(query,":",2)
+    let agent = if parts.len() == 2 { parts[0].clone() } else { "" }
+    let prefix = if parts.len() == 2 { parts[1].clone() } else { query.clone() }
+    if prefix.is_empty() { fail Problem { msg: "empty session id" } }
+    let matches: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        if !agent.is_empty() && m.agent != agent { continue }
+        if m.id == prefix { return m.clone() }
+        if m.id.starts_with(prefix) && (prefix.contains("/") || !m.id.contains("/")) {
+            matches.push(i)
+            names.push(uid(m))
+        }
+    }
+    if matches.len() == 1 { return c.entries[matches[0]].clone() }
+    if matches.is_empty() { fail Problem { msg: "no session matches $query (try `codeagentlog ls --all`)" } }
+    fail Problem { msg: "$query is ambiguous (${matches.len()} matches):\n${std.text.join(names,"\n")}" }
+}
+priv fn load(o: Options, m: Meta) -> Session needs { Host, Dates, std.sys.Fs } fails { Problem } {
+    if has(o,"db") { return database(m,o.db)? }
+    let s = read_log(m.agent,m.path,file_time(m.path))?
+    s.meta.title = m.title.clone()
+    s.meta.source = m.source.clone()
+    move s
+}
