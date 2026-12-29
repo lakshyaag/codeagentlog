@@ -2,6 +2,24 @@
 
 The Rust application at the repository root is unchanged. This directory builds an independent CLI with the same nine commands: `ls`, `tree`, `show`, `grep`, `path`, `export`, `doctor`, `setup`, and `guide`.
 
+## Try the preview
+
+Blood previews are separate [GitHub prereleases](https://github.com/lakshyaag/codeagentlog/releases) for Apple Silicon macOS. The regular installers still ship Rust. See the [changelog](CHANGELOG) and [maintainer release steps](RELEASING.md).
+
+After a preview has been published, download and verify it in an empty directory:
+
+```sh
+tag=blood-v0.4.0-alpha.1
+gh release download "$tag" -R lakshyaag/codeagentlog -p '*.tar.gz*'
+shasum -a 256 -c *.tar.gz.sha256
+tar -xzf codeagentlog-blood-aarch64-apple-darwin.tar.gz
+./codeagentlog-blood --version
+mkdir -p "$HOME/.local/bin"
+install -m 755 codeagentlog-blood "$HOME/.local/bin/codeagentlog-blood"
+```
+
+The archive is not notarized. You can also build from source below. When following suggested commands from the preview, use `codeagentlog-blood` instead of `codeagentlog` to keep using that build. To roll back, remove the preview binary; Rust and its installer are unaffected.
+
 ## Build and run
 
 From the repository root, with Blood 0.0.26, Clang and SQLite headers/libraries installed:
@@ -44,7 +62,7 @@ From the repository root, with Rust/Cargo, Bash, jq, sqlite3 and Node 22+:
 CHECK_PERF=1 node blood/bench.mjs
 ```
 
-`test.sh` checks and lints Blood, runs the native-language tests, builds the CLI and compiles the existing `tests/cli.rs` against it without editing the Rust suite or its golden files. `parity.mjs` compares JSON results to a release Rust build using isolated fixture copies, exercises read-only database access and parallel scans, and checks malformed lines, branch cycles, cache invalidation, invalid inputs and export protection.
+`test.sh` checks and lints Blood, runs its unit tests, builds the CLI and compiles the existing `tests/cli.rs` against it. Only the expected exporter version in a temporary copy of the ATIF golden changes. `parity.mjs` checks each exporter against its own CLI version and compares the remaining JSON against Rust. It also exercises read-only database access, parallel scans, malformed lines, branch cycles, cache invalidation, invalid inputs and export protection.
 
 `bench.mjs [decimal-MB] [sessions] [runs]` generates temporary pi logs with repeated text. Default: 1,600 MB, 400 sessions, five runs per case. It measures median wall time including process startup, validates results, alternates execution order and clears each binary's separate metadata cache before every empty-cache sample. It does **not** evict filesystem pages. Long rare words benefit particularly from the repetitive data; short misses and common hits exercise scans and parsing instead. Try `node blood/bench.mjs 64 2000 7` for many small files.
 

@@ -26,6 +26,10 @@ Every hit ends with the exact command to open it.
 
 ## Install
 
+The installers below ship the stable Rust CLI. For the optional Apple Silicon macOS
+preview, see [Blood builds and release notes](blood/README.md). The preview installs
+alongside Rust as `codeagentlog-blood`.
+
 macOS and Linux:
 
 ```sh

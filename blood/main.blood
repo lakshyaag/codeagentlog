@@ -1,8 +1,10 @@
 namespace codeagentlog
 
+priv const APP_VERSION: str = "0.4.0-dev.0"
+
 priv fn execute(o: Options) -> str needs { Host, Dates, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     if o.cmd == "help" { return HELP.clone() }
-    if o.cmd == "version" { return "codeagentlog 0.3.0 (Blood)\n" }
+    if o.cmd == "version" { return "codeagentlog $APP_VERSION (Blood)\n" }
     if o.cmd == "guide" {
         let body = at(std.text.splitn(SKILL,"\n---\n",2),1).trim_start()
         if o.machine { return obj([pair("guide",json(body))]) }

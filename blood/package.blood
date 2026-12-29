@@ -1,6 +1,6 @@
 Package {
     name: "codeagentlog"
-    version: "0.3.0"
+    version: "0.4.0-dev.0"
     ffi: Ffi {
         symbols: ["cal_*"]
         common: Link { c_sources: ["host.c"], libs: ["sqlite3"] }

@@ -23,7 +23,14 @@ function run(bin,args,ok=true) {
 function files() {
   return readdirSync(home,{recursive:true}).filter(p => /\.jsonl?$/.test(p)).sort().map(p => [p,readFileSync(join(home,p),'utf8')]);
 }
+const version=bin=>execFileSync(bin,['--version'],{encoding:'utf8'}).trim().split(' ')[1];
+const rustVersion=version(rust), bloodVersion=version(blood);
 function compare(a,b,at='') {
+  if (at.endsWith('.extra.codeagentlog.version')) {
+    assert.equal(a,rustVersion,at);
+    assert.equal(b,bloodVersion,at);
+    return;
+  }
   if (typeof a==='object' && a && typeof b==='object' && b) {
     assert.equal(Array.isArray(a),Array.isArray(b),at);
     assert.deepEqual(Object.keys(a).sort(),Object.keys(b).sort(),at);

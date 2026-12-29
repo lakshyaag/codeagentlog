@@ -162,7 +162,7 @@ priv fn trajectory(o: Options, c: Catalog, s: Session, depth: u64) -> str needs 
     }
     let steps: Vec<str> = []
     for i in 0..tr.steps.len() { steps.push(step_json(tr.steps[i],i+1,m.model)) }
-    let version = named("version","0.3.0")
+    let version = named("version",APP_VERSION)
     let info: Vec<str> = [version.clone(),named("agent",m.agent),named("session_id",uid(m)),named("path",tilde(o,m.path)),pair("cwds",json(m.cwds)),
         named("git_branch",m.git),named("parent_id",m.parent),named("child_kind",m.child),named("started",iso(m.start)),named("updated",iso(m.end)),
         pair("prompt_count",json(m.prompts)),pair("record_count",json(m.count)),pair("dropped_records",json(tr.dropped)),named("branch",b.selected)]
