@@ -70,6 +70,31 @@ priv fn window(s: str) -> Window fails { Problem } {
     let n = number(s)?
     Window { lo: n, hi: n }
 }
+priv fn ranges(spec: str) -> Vec<Window> fails { Problem } {
+    let result: Vec<Window> = []
+    if spec.is_empty() { result.push(Window {}); return move result }
+    for item in spec.split(",") {
+        let part = item.trim()
+        if part.is_empty() || part.starts_with("-") || part.ends_with("-") { fail Problem { msg:"invalid --turns $spec" } }
+        result.push(window(part.replace("-",".."))?)
+    }
+    move result
+}
+priv fn includes(windows: Vec<Window>, idx: u64) -> bool {
+    for w in windows { if w.lo<=idx && idx<=w.hi { return true } }
+    false
+}
+priv fn remaining(windows: Vec<Window>, next: u64, last: u64) -> str {
+    let parts: Vec<str> = []
+    for w in windows {
+        let lo = std.num.max(next,w.lo)
+        let hi = std.num.min(last,w.hi)
+        if lo>hi { continue }
+        let end = if hi==std.u64.MAX { "" } else { "$hi" }
+        parts.push("$lo..$end")
+    }
+    std.text.join(parts,",")
+}
 priv fn role_allowed(o: Options, t: Turn) -> bool {
     (!t.aux || has(o,"events")) && (!has(o,"role") || one_of(t.role,opt(o,"role")))
 }

@@ -46,3 +46,38 @@ test "component boundaries distinguish sibling folders sharing a prefix" {
     assert under("/repo/sub","/repo")
     assert !under("/repo-other","/repo")
 }
+
+test "file signatures keep all alignments, lengths, and ASCII case variants" {
+    let prefix = std.text.repeat("sample ",2500)
+    for i in 0..4u64 {
+        let text = "$prefix${spaces(i)}MixedCase-pattern"
+        let sig = signature(text)
+        assert !sig.is_empty()
+        for n in 1..=17u64 {
+            assert possible(sig,probes(cut("mixedcase-pattern",n)))
+        }
+        assert !possible(sig,probes("definitely-absent"))
+    }
+    assert possible("",probes("missing-filter"))
+    assert possible("invalid",probes("broken-filter"))
+}
+
+test "disjoint ranges stay disjoint after a page break" {
+    let requested = ranges("1,4-6,10..12")?
+    assert remaining(requested,5,std.u64.MAX)=="5..6,10..12"
+    assert remaining(ranges("")?,3,5)=="3..5"
+    assert (try ranges("2,,4")).is_err()
+}
+
+test "raw filtering does not hide decoded characters or generated labels" {
+    let control = Meta { agent:"pi", path:"" }
+    inspect_escapes(mut control,r"\u001b[0m \u00e9")
+    assert control.raw_safe && !control.ascii
+    for s in [r"\u005c",r"\u0041",r"\u005f",r"\u002D",r"\u0039"] {
+        let escaped = Meta { agent:"pi", path:"" }
+        inspect_escapes(mut escaped,s)
+        assert !escaped.raw_safe
+    }
+    assert raw_word("real-word_3")
+    for s in ["v3","pi session","content","block","1e-5","read filename","a/b"] { assert !raw_word(s) }
+}

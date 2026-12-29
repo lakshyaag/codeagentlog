@@ -89,16 +89,28 @@ int32_t cal_open(const char *s,size_t n,int32_t readonly) {
     sqlite3_db_config(db,SQLITE_DBCONFIG_TRUSTED_SCHEMA,0,NULL);
     return 1;
 }
-int32_t cal_sql(const char *s,size_t n,const char *a,size_t na,const char *b,size_t nb) {
-    sqlite3_finalize(query); query=NULL;
-    if (!db || n>INT32_MAX || na>INT32_MAX || nb>INT32_MAX ||
-        sqlite3_prepare_v2(db,s,(int)n,&query,NULL)!=SQLITE_OK || !query) return -1;
-    int params=sqlite3_bind_parameter_count(query);
-    if (params>0 && sqlite3_bind_text(query,1,a,(int)na,SQLITE_TRANSIENT)) return -1;
-    if (params>1 && sqlite3_bind_text(query,2,b,(int)nb,SQLITE_TRANSIENT)) return -1;
+// Return the first column's byte count, or zero at EOF. Scan queries exclude
+// empty values so they can distinguish EOF from an empty result.
+int32_t cal_next(void) {
+    if (!query) return -1;
     int rc=sqlite3_step(query);
     if (rc==SQLITE_ROW) return sqlite3_column_bytes(query,0);
     return rc==SQLITE_DONE ? 0 : -1;
+}
+int32_t cal_sql(const char *s,size_t n,const char *a,size_t na,const char *b,size_t nb) {
+    if (!db || n>INT32_MAX || na>INT32_MAX || nb>INT32_MAX) return -1;
+    const char *prev=query ? sqlite3_sql(query) : NULL;
+    if (prev && strlen(prev)==n && !memcmp(s,prev,n)) {
+        sqlite3_reset(query);
+        sqlite3_clear_bindings(query);
+    } else {
+        sqlite3_finalize(query); query=NULL;
+        if (sqlite3_prepare_v2(db,s,(int)n,&query,NULL)!=SQLITE_OK || !query) return -1;
+    }
+    int params=sqlite3_bind_parameter_count(query);
+    if (params>0 && sqlite3_bind_text(query,1,a,(int)na,SQLITE_TRANSIENT)) return -1;
+    if (params>1 && sqlite3_bind_text(query,2,b,(int)nb,SQLITE_TRANSIENT)) return -1;
+    return cal_next();
 }
 void cal_copy(char *out,size_t n) {
     if (query && n && n==(size_t)sqlite3_column_bytes(query,0)) {

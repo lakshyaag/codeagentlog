@@ -1,0 +1,85 @@
+namespace codeagentlog
+
+// A negative filter, never a source of results. Sample one four-byte word per
+// four file bytes. Every literal of length >=7 covers a complete sampled word
+// regardless of its alignment. At least one possible alignment must survive.
+// Fold ASCII via OR (extra punctuation collisions are harmless). Saturated
+// filters, escapes, non-ASCII folding and bad cache data take the ordinary path.
+priv const FILTER_BYTES: u64 = 1024
+priv fn bucket(bytes: [u8], offset: u64) -> u64 {
+    let word = std.bytes.load_u32_le(bytes,offset) | 0x20202020
+    std.hash.mix64(word.to_u64()) % (FILTER_BYTES*8)
+}
+priv fn signature(bytes: [u8]) -> str {
+    if bytes.len<16384 { return "" }
+    let bits: Vec<u8> = Vec.filled(FILTER_BYTES,0)
+    let used: u64 = 0
+    for i in 0..(bytes.len/4) {
+        let k = bucket(bytes,i*4)
+        let mask: u8 = 1 << (k%8).to_u8()
+        let pos = k/8
+        if bits[pos] & mask == 0 {
+            bits[pos] = bits[pos] | mask
+            used+=1
+            if used>=FILTER_BYTES*7 { return "" }
+        }
+    }
+    std.enc.base64_str(bits,.Standard)
+}
+// Most JSON escapes in logs are terminal control codes. Only escapes that
+// could supply a word character (or another embedded JSON escape) defeat the
+// literal byte check. Non-ASCII escapes also disable ASCII-only folding.
+priv fn inspect_escapes(mut m: Meta, bytes: [u8]) {
+    let start: u64 = 0
+    m.ascii = std.bytes.is_ascii(bytes)
+    while start<bytes.len {
+        let pos = std.bytes.find(bytes,start,bytes.len,r"\u")
+        if pos==bytes.len { break }
+        start = pos+2
+        let .Some(cp) = std.json.decode_hex4(bytes,start) else { continue }
+        if cp>=128 { m.ascii = false; continue }
+        if std.text.is_ascii_alnum(cp.to_u8()) || cp==45 || cp==95 || cp==92 { return }
+    }
+    m.raw_safe = true
+}
+
+// Search operates on rendered blocks, not JSON. Separators (e.g. the space
+// between a tool name and its arguments), normalized numbers and adapter labels
+// need not appear in the file. Only reject on words that must come from input.
+priv fn raw_word(needle: str) -> bool {
+    let lower = std.text.ascii_lower_str(needle)
+    let word = false
+    for ch in lower.chars() {
+        if ch>='a' && ch<='z' {
+            // Version labels (v3) and scientific notation (1e-3).
+            if ch!='e' && ch!='v' { word = true }
+            continue
+        }
+        if (ch<'0' || ch>'9') && ch!='-' && ch!='_' { return false }
+    }
+    word && !"pi session content block continued in claude source cli null true false".contains(lower)
+}
+priv fn probes(needle: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Cap work for unusually long patterns; testing any prefix remains safe.
+    if needle.len>=7 {
+        for i in 0..std.num.min(needle.len-3,64) { out.push(bucket(needle,i)) }
+    }
+    move out
+}
+priv fn possible(sig: str, checks: Vec<u64>) -> bool {
+    if sig.is_empty() || checks.is_empty() { return true }
+    let bits = std.enc.base64_decode_vec(sig,.Standard) ?? []
+    if bits.len()!=FILTER_BYTES { return true }
+    for alignment in 0..4u64 {
+        let i = alignment
+        while i<checks.len() {
+            let k = checks[i]
+            let mask: u8 = 1 << (k%8).to_u8()
+            if bits[k/8] & mask == 0 { break }
+            i+=4
+        }
+        if i>=checks.len() { return true }
+    }
+    false
+}

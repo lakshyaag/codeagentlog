@@ -15,6 +15,7 @@ priv extern service Host {
     fn open(path: [u8], readonly: i32) -> i32 = "cal_open"
     fn close() = "cal_close"
     fn sql(query: [u8], a: [u8], b: [u8]) -> i32 = "cal_sql"
+    fn next_row() -> i32 = "cal_next"
     fn copy(mut out: [u8]) = "cal_copy"
 }
 
@@ -27,6 +28,9 @@ priv struct Meta {
     spawn: str = "", fork: str = "", continued: str = "", start: i64 = 0, end: i64 = 0
     prompts: u64 = 0, count: u64 = 0, first: Vec<str> = [], last: Vec<str> = []
     bad: u64 = 0, unknown: Map<str,u64> = Map.new()
+    // Raw byte filtering is unsafe when decoding or unwrapping joins words.
+    raw_safe: bool = false, large: bool = false
+    ascii: bool = false, signature: str = ""
 }
 
 priv struct Block {
@@ -144,7 +148,9 @@ priv fn canonical(path: str) -> str needs { Host } {
 priv fn parent_dir(path: str) -> str { std.path.parent(path) ?? "" }
 priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
 priv fn sql_text(query: str, key: str) -> str needs { Host } {
-    let n = Host.sql(query,key,"")
+    row_text(Host.sql(query,key,""))
+}
+priv fn row_text(n: i32) -> str needs { Host } {
     if n <= 0 { return "" }
     let bytes: Vec<u8> = Vec.filled(n.to_u64(),0)
     Host.copy(mut bytes.items.slice_mut(0,n.to_u64()))

@@ -44,7 +44,7 @@ priv fn probe(dir: str, slug: str, depth: u64) -> str needs { std.sys.Fs } {
     }
     ""
 }
-priv fn unwrap_prompt(mut b: Block) -> i64 needs { Dates } {
+priv fn unwrap_prompt(mut m: Meta, mut b: Block) -> i64 needs { Dates } {
     let s = b.text.clone()
     let ts: i64 = 0
     if (try std.text.split_once(s,"<timestamp>")) is .Ok(a) {
@@ -58,7 +58,10 @@ priv fn unwrap_prompt(mut b: Block) -> i64 needs { Dates } {
             s = "${a.before}${z.before.trim()}${z.after}"
         }
     }
-    b.text = s.trim()
+    // Removing an inline wrapper can join words. Outer wrappers are safe.
+    let text = s.trim()
+    if m.raw_safe && !b.text.contains(text) { m.raw_safe = false }
+    b.text = move text
     ts
 }
 priv fn cursor_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) needs { Dates } {
@@ -70,7 +73,7 @@ priv fn cursor_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value
         if role == "user" {
             for b in mut t.blocks {
                 if b.tag == "text" {
-                    let stamp_ms = unwrap_prompt(mut b)
+                    let stamp_ms = unwrap_prompt(mut m,mut b)
                     if t.ts == 0 { t.ts = stamp_ms }
                 }
             }
@@ -138,15 +141,47 @@ priv fn bubble(mut s: Session, mut p: Parser, v: std.json.Value) {
     }
     s.turns.push(move t)
 }
+// Cursor v18 can leave both legacy conversation arrays empty. A direct header
+// list still gives authoritative order; otherwise use only this composer's key
+// range. Bubble keys contain slashes and are not chronological.
+priv struct DatedBubble { time: i64, ordinal: u64, data: std.json.Value }
+priv fn scan_bubbles(mut s: Session, mut p: Parser, id: str) needs { Host } fails { Problem } {
+    let rows: Vec<DatedBubble> = []
+    let sql = "SELECT value FROM cursorDiskKV WHERE key>=?1 AND key<?2 AND length(value)>0 ORDER BY key"
+    let n = Host.sql(sql,"bubbleId:$id:","bubbleId:$id;")
+    while n>0 {
+        let data = std.json.Value.parse(row_text(n)) ?? .Null
+        if data.is_object() {
+            let time = stamp(field(data,"createdAt"))
+            let ordinal = rows.len()
+            rows.push(DatedBubble { time, ordinal, data: move data })
+        } else { s.meta.bad += 1 }
+        n = Host.next_row()
+    }
+    if n<0 { fail Problem { msg:"could not read Cursor bubbles for $id" } }
+    rows.sort_by { a,b => if a.time==b.time { a.ordinal.cmp(b.ordinal) } else { a.time.cmp(b.time) } }
+    for row in rows { bubble(mut s,mut p,row.data) }
+}
+priv fn direct_headers(v: std.json.Value) -> bool {
+    if !v.is_array() || v.len()==0 { return false }
+    for h in list(v) { if val(h,"bubbleId").is_empty() { return false } }
+    true
+}
 priv fn cursor_value(key: str) -> std.json.Value needs { Host } {
     std.json.Value.parse(sql_text("SELECT value FROM cursorDiskKV WHERE key=?1",key)) ?? .Null
 }
-priv fn database(m: Meta, path: str) -> Session needs { Host, Dates, std.sys.Fs } fails { Problem } {
-    if m.agent != "cursor" { fail Problem { msg: "--db only applies to cursor sessions" } }
+priv fn open_cursor(path: str) needs { Host, std.sys.Fs } fails { Problem } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Problem { msg: "Cursor's database not found at $path (set CODEAGENTLOG_CURSOR_DB)" } }
     let encoded = canonical(path).replace("%","%25").replace("?","%3f").replace("#","%23")
     if Host.open("file:$encoded?immutable=1",1) == 0 { fail Problem { msg: "cannot open Cursor's database" } }
+}
+priv fn database(m: Meta, path: str) -> Session needs { Host, std.sys.Fs } fails { Problem } {
+    if m.agent != "cursor" { fail Problem { msg: "--db only applies to cursor sessions" } }
+    open_cursor(path)?
     defer Host.close()
+    cursor_session(m)?
+}
+priv fn cursor_session(m: Meta) -> Session needs { Host, std.sys.Fs } fails { Problem } {
     let id = leaf(m.id)
     let doc = cursor_value("composerData:$id")
     if doc.is_null() { fail Problem { msg: "${uid(m)} is not in Cursor's database" } }
@@ -155,13 +190,21 @@ priv fn database(m: Meta, path: str) -> Session needs { Host, Dates, std.sys.Fs 
     let model = val(field(doc,"modelConfig"),"modelName")
     if model != "default" && !model.is_empty() { s.meta.model = model.clone() }
     let headers = field(doc,"fullConversationHeadersOnly")
-    if headers.len() == 0 { headers = field(doc,"conversation") }
-    if headers.len() == 0 { fail Problem { msg: "no messages in ${uid(m)}" } }
-    let p = Parser {}
-    for h in list(headers) {
-        let b = cursor_value("bubbleId:$id:${val(h,"bubbleId")}")
-        if b.is_null() { bubble(mut s,mut p,h) } else { bubble(mut s,mut p,b) }
+    if !headers.is_array() || headers.len()==0 { headers = field(doc,"conversation") }
+    if !headers.is_array() || headers.len()==0 {
+        let log = field(doc,"headerLog")
+        if direct_headers(log) { headers = log.clone() }
     }
+    let p = Parser {}
+    if headers.is_array() && headers.len()>0 {
+        for h in list(headers) {
+            let b = cursor_value("bubbleId:$id:${val(h,"bubbleId")}")
+            if b.is_null() { bubble(mut s,mut p,h) } else { bubble(mut s,mut p,b) }
+        }
+    } else {
+        scan_bubbles(mut s,mut p,id)?
+    }
+    if s.turns.is_empty() { fail Problem { msg: "no messages in ${uid(m)}" } }
     finalize(mut s,file_time(m.path))
     move s
 }

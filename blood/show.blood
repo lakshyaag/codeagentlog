@@ -148,15 +148,17 @@ priv fn show_session(o: Options, c: Catalog, s: Session) -> str needs { Host } f
     let id = uid(m)
     let all = has(o,"all-branches")
     let b = branches(s,opt(o,"branch"),all)?
-    let w = window(opt(o,"turns"))?
+    let windows = ranges(opt(o,"turns"))?
     let spawns: Map<str,str> = Map.new()
     for i in kids(c,m) {
         let k = c.entries[i]
         if !k.spawn.is_empty() { let _ = spawns.insert(k.spawn.clone(),uid(k)) }
     }
     let selected: Vec<u64> = []
+    let head = num(o,"head",std.u64.MAX)
     for t in s.turns {
-        if visible(b,t) && t.idx>=w.lo && t.idx<=w.hi && keep(o,t) { selected.push(t.idx-1) }
+        if selected.len()>=head { break }
+        if visible(b,t) && includes(windows,t.idx) && keep(o,t) { selected.push(t.idx-1) }
     }
     let first = sub(selected.len(),num(o,"tail",selected.len()))
     let budget = num(o,"max-chars",20000)
@@ -179,9 +181,10 @@ priv fn show_session(o: Options, c: Catalog, s: Session) -> str needs { Host } f
             let flags = follow(o,"thinking,db,branch,all-branches,events")
             text = "${cut(text,room)}\n  … ${n-room} chars omitted; full: codeagentlog show ${quote(id)} --turns ${t.idx} --tools full --max-chars 0$flags\n"
         } else if used>0 && n>room {
-            let end = if w.hi==std.u64.MAX { "" } else { "${w.hi}" }
+            let last = if has(o,"head") { selected[selected.len()-1]+1 } else { std.u64.MAX }
+            let range = remaining(windows,t.idx,last)
             let flags = follow(o,"role,tools,chat,thinking,events,all-branches,db,branch,max-chars")
-            next = "codeagentlog show ${quote(id)} --turns ${t.idx}..$end$flags"
+            next = "codeagentlog show ${quote(id)} --turns $range$flags"
             out.push("\n-- truncated at $budget chars (record ${t.idx}/${m.count}). next: $next\n")
             break
         }

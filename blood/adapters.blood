@@ -189,7 +189,7 @@ priv fn claude_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value
             event(mut t,"continued in claude:${m.continued}",v)
         },
         _ => {
-            if !one_of(ty,"last-prompt,mode,permission-mode,atis-latch,file-history-snapshot,file-history-delta,queue-operation,agent-name,cost-state,pr-link,agent-setting,tag") { unknown(mut m,ty) }
+            if !one_of(ty,"last-prompt,mode,permission-mode,atis-latch,file-history-snapshot,file-history-delta,queue-operation,agent-name,cost-state,pr-link,agent-setting,tag,api-request-blob,api-request,session-owner,tools-used,api-request-shape,frame-link,relocated") { unknown(mut m,ty) }
             event(mut t,"",v)
         },
     }

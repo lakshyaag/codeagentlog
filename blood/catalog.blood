@@ -26,7 +26,6 @@ priv fn files(o: Options, agent: str) -> Vec<str> needs { std.sys.Fs } {
     if agent == "codex" { discover("$dir/archived_sessions",agent,0,mut paths) }
     let folder = if agent == "pi" || agent == "codex" { "sessions" } else { "projects" }
     discover("$dir/$folder",agent,0,mut paths)
-    paths.sort()
     move paths
 }
 priv fn names_index(o: Options) -> Map<str,str> needs { std.sys.Fs } {
@@ -50,6 +49,7 @@ priv fn file_time(path: str) -> i64 needs { std.sys.Fs } {
     let .Ok(info) = (try std.sys.Fs.stat(path)) else { return 0 }
     info.modified.ns/1000000
 }
+priv const LARGE_LOG: u64 = 8388608
 priv struct Job { path: str, agent: str, key: str, mtime: i64 }
 
 priv fn scan(job: Job) -> Option<Meta> needs { Dates, std.sys.Fs } {
@@ -57,29 +57,75 @@ priv fn scan(job: Job) -> Option<Meta> needs { Dates, std.sys.Fs } {
     .Some(s.meta.clone())
 }
 
-// Keep database access serial. Collect hits immediately, then parse only changed files.
+priv struct CacheRow { path: str, agent: str, entry: str }
+priv enum Checked { Hit(Meta), Miss(Job), Large(Job), Failed }
+
+priv fn check_cache(row: CacheRow) -> Checked needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.stat(row.path)) else { return .Failed }
+    let side = if row.agent=="claude" && leaf(parent_dir(row.path))=="subagents" {
+        file_time(row.path.replace(".jsonl",".meta.json"))
+    } else { 0 }
+    let key = "7:${row.agent}:${info.modified.ns}:${info.len}:$side:"
+    if row.entry.starts_with(key) {
+        if (try std.json.decode<Meta>(row.entry[key.len()..])) is .Ok(m) {
+            if m.path==row.path && m.agent==row.agent { return .Hit(move m) }
+        }
+    }
+    let job = Job { path:row.path.clone(), agent:row.agent.clone(), key:move key, mtime:info.modified.ns/1000000 }
+    if info.len>LARGE_LOG { .Large(move job) } else { .Miss(move job) }
+}
+
+// Read a sorted range per agent rather than preparing a point lookup per file.
+// The delimiter cannot occur in a path. Only files discovered on disk are
+// returned; deleted/renamed cache rows cannot resurrect sessions.
+priv fn cached_rows(base: str, count: u64) -> Map<str,str> needs { Host } {
+    let found: Map<str,str> = Map.new()
+    found.reserve(count)
+    let sql = "SELECT path || char(0) || entry FROM blood_v1 WHERE path>=?1 AND path<?2 ORDER BY path"
+    let n = Host.sql(sql,"$base/","${base}0")
+    while n>0 {
+        let row = row_text(n)
+        if (try std.text.split_once(row,"\x00")) is .Ok(parts) {
+            let _ = found.insert(parts.before.clone(),parts.after.clone())
+        }
+        n = Host.next_row()
+    }
+    move found
+}
+// Only the caller touches SQLite. Validate file stamps and decode cached JSON in parallel.
 // Large files run one at a time to avoid multiplying peak memory by the core count.
 priv fn collect_metadata(o: Options, mut c: Catalog) needs { Host, Dates, std.sys.Fs, std.tasks.Tasks } {
     let cache = !has(o,"no-cache") && cache_open(o.cache)
-    let jobs: Vec<Job> = []
-    let large: Vec<Job> = []
+    // Drain the indexed reads before parsing so slow reads don't hold a lock.
+    let rows: Vec<CacheRow> = []
     for agent in o.agents {
-        for path in files(o,agent) {
-            let .Ok(info) = (try std.sys.Fs.stat(path)) else { c.failures.push(path.clone()); continue }
-            let side = if agent == "claude" && leaf(parent_dir(path)) == "subagents" { file_time(path.replace(".jsonl",".meta.json")) } else { 0 }
-            let key = "$agent:${info.modified.ns}:${info.len}:$side:"
-            if cache {
-                let row = sql_text("SELECT entry FROM blood_v1 WHERE path=?1",path)
-                if row.starts_with(key) {
-                    if (try std.json.decode<Meta>(row[key.len()..])) is .Ok(m) {
-                        if m.path == path && m.agent == agent { c.entries.push(m.clone()); continue }
-                    }
-                }
-            }
-            let job = Job { path:path.clone(), agent:agent.clone(), key:key.clone(), mtime:info.modified.ns/1000000 }
-            if info.len>8388608 { large.push(move job) } else { jobs.push(move job) }
+        let paths = files(o,agent)
+        if paths.is_empty() { continue }
+        let cached = if cache { cached_rows(root(o,agent),paths.len()) } else { Map.new() }
+        for path in paths {
+            let entry = cached.remove(path) ?? ""
+            rows.push(CacheRow { path:path.clone(), agent:agent.clone(), entry:move entry })
         }
     }
+    let checked: Vec<Checked> = []
+    if rows.len()>=64 {
+        checked = std.tasks.par_map_dynamic(rows.view_of(),8) { row => check_cache(row) }
+    } else {
+        for row in rows { checked.push(check_cache(row)) }
+    }
+    let jobs: Vec<Job> = []
+    let large: Vec<Job> = []
+    let row_index: u64 = 0
+    for result in move checked {
+        match move result {
+            .Hit(m) => c.entries.push(move m),
+            .Miss(job) => jobs.push(move job),
+            .Large(job) => large.push(move job),
+            .Failed => c.failures.push(rows[row_index].path.clone()),
+        }
+        row_index+=1
+    }
+    rows.clear()
     let parsed: Vec<Option<Meta>> = []
     if jobs.len()>=8 {
         parsed = std.tasks.par_map_dynamic(jobs.view_of(),1) { job => scan(job) }
@@ -98,7 +144,10 @@ priv fn collect_metadata(o: Options, mut c: Catalog) needs { Host, Dates, std.sy
     if cache { Host.close() }
 }
 priv fn parent_uid(m: Meta) -> str { if m.parent.is_empty() { "" } else { "${m.agent}:${m.parent}" } }
-priv fn kids(c: Catalog, m: Meta) -> Vec<u64> { c.children.lookup(uid(m)) ?? [] }
+priv fn kids(c: Catalog, m: Meta) -> Vec<u64> {
+    if c.children.len()==0 { return [] }
+    c.children.lookup(uid(m)) ?? []
+}
 priv fn primary(m: Meta) -> str { at(m.cwds,0) }
 priv fn folder(o: Options, m: Meta) -> str { tilde(o,pick(primary(m),"(unknown cwd)")) }
 priv fn fork_id(c: Catalog, m: Meta) -> str {
@@ -110,7 +159,11 @@ priv fn catalog(o: Options) -> Catalog needs { Host, Dates, std.sys.Fs, std.task
     collect_metadata(o,mut c)
     let index = if o.agents.contains("codex") { names_index(o) } else { Map.new() }
     let canonical_dirs: Map<str,str> = Map.new()
+    let linked = false
+    let need_paths = one_of(o.cmd,"show,export,path") || has(o,"session")
     for m in mut c.entries {
+        if !m.parent.is_empty() { linked = true }
+        if !m.fork.is_empty() { need_paths = true }
         if m.agent=="codex" {
             let name = index.lookup(m.id) ?? ""
             title(mut m,name,"thread_name")
@@ -120,15 +173,23 @@ priv fn catalog(o: Options) -> Catalog needs { Host, Dates, std.sys.Fs, std.task
             dir = canonical_dirs.lookup(dir) ?? dir.clone()
         }
     }
-    c.entries.sort_by { a,b => b.end.cmp(a.end) }
+    // Cache hits and fresh parses can arrive in different orders. Break ties
+    // by path here rather than sorting every discovery list as well.
+    c.entries.sort_by { a,b => if a.end==b.end { a.path.cmp(b.path) } else { b.end.cmp(a.end) } }
+    let detect = !o.current.is_empty() || !o.running.is_empty()
+    if !linked && !need_paths && !detect { return move c }
+    let cutoff = Host.now()-60000
     for i in 0..c.entries.len() {
         let m = c.entries[i]
+        if need_paths { let _ = c.paths.insert(m.path.clone(),i) }
+        if !linked && !detect { continue }
         let id = uid(m)
-        let _ = c.paths.insert(m.path.clone(),i)
-        let _ = c.ids.insert(id.clone(),i)
+        if linked { let _ = c.ids.insert(id.clone(),i) }
+        if !detect { continue }
         if id == o.current || m.path == o.current || (!m.parent.is_empty() && "${m.agent}:${leaf(m.id)}" == o.current) { c.current = id.clone() }
-        if c.current.is_empty() && m.agent == o.running && m.parent.is_empty() && m.cwds.contains(o.dir) && m.end >= Host.now()-60000 { c.current = id.clone() }
+        if c.current.is_empty() && m.agent == o.running && m.parent.is_empty() && m.cwds.contains(o.dir) && m.end >= cutoff { c.current = id.clone() }
     }
+    if !linked { return move c }
     for i in 0..c.entries.len() {
         let m = c.entries[i]
         let parent = parent_uid(m)
@@ -154,9 +215,12 @@ priv fn in_scope(o: Options, m: Meta) -> bool {
     }
     false
 }
-priv fn owner(c: Catalog, i: u64) -> u64 { c.ids.lookup(parent_uid(c.entries[i])) ?? i }
+priv fn owner(c: Catalog, i: u64) -> u64 {
+    if c.entries[i].parent.is_empty() { return i }
+    c.ids.lookup(parent_uid(c.entries[i])) ?? i
+}
 priv fn resolve(o: Options, c: Catalog) -> Meta needs { Host, Dates, std.sys.Fs } fails { Problem } {
-    let query = arg(o)
+    let query = if o.cmd=="grep" { opt(o,"session") } else { arg(o) }
     if query.is_empty() { fail Problem { msg: "empty session id" } }
     if query == "@last" || query.starts_with("@last:") {
         let agent = at(query.split(":"),1)

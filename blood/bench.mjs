@@ -47,7 +47,7 @@ try {
   mkdirSync(sessions, {recursive:true});
   let total = 0;
   for (let i = 0; i < files; i++) total += generate(i);
-  console.log(`${files} sessions, ${(total/1e6).toFixed(1)} MB; ${runs} warm runs (median wall ms); OS file cache not flushed`);
+  console.log(`${files} sessions, ${(total/1e6).toFixed(1)} MB; ${runs} runs per case (median wall ms); OS file cache not flushed`);
   console.log('binary bytes (Rust/Blood):', bins.map(x => statSync(x).size).join(' / '));
   const cases = [
     ['ls, empty cache', ['ls',project,'--json'], x => JSON.parse(x).total === files],
@@ -57,12 +57,17 @@ try {
     ['grep, miss', ['grep','no-such-token-931',project], x => x.startsWith('no matches')],
     ['grep, rare hit', ['grep',needle,project,'--json'], x => JSON.parse(x).total_sessions === 1],
     ['grep, folded', ['grep',needle.toUpperCase(),project,'-i','--json'], x => JSON.parse(x).total_sessions === 1],
+    // Short patterns cannot use the sampled signature. Exercise raw scans
+    // and full parsing; do not measure only the favorable rejection path.
+    ['grep, short miss', ['grep','qzx',project], x => x.startsWith('no matches')],
+    ['grep, common', ['grep','check',project,'--role','user','--json','--limit','2'], x => JSON.parse(x).total_sessions === files],
   ];
   const results = [];
   for (const [label, args, valid] of cases) {
     const times = [[],[]];
-    for (let r=0; r < (label.includes('empty') ? 1 : runs); r++) {
+    for (let r=0; r < runs; r++) {
       for (const bin of r%2 ? [1,0] : [0,1]) {
+        if (label.includes('empty')) rmSync(join(home,`cache-${bin}`),{recursive:true,force:true});
         const {ms,out} = test(bin,args);
         assert(valid(out), `${label}: invalid result from ${bins[bin]}`);
         times[bin].push(ms);
@@ -70,12 +75,16 @@ try {
     }
     const [rust,blood] = times.map(median);
     console.log(`${label.padEnd(18)} rust ${rust.toFixed(1)}  blood ${blood.toFixed(1)}  ratio ${(blood/rust).toFixed(2)}`);
-    results.push([label,blood]);
+    results.push([label,blood,rust]);
   }
   if (process.env.CHECK_PERF === '1') {
     for (const [label,ms] of results) {
       if (label.endsWith('warm')) assert(ms < 100, `${label} exceeded 100 ms`);
       if (label.startsWith('grep')) assert(ms < 2000, `${label} exceeded 2 s`);
     }
+  }
+  if (process.env.BEAT_RUST === '1') {
+    const slower = results.filter(([,blood,rust]) => blood >= rust).map(([label]) => label);
+    assert.equal(slower.length,0,`Blood did not beat Rust: ${slower.join('; ')}`);
   }
 } finally { rmSync(home, {recursive:true,force:true}); }

@@ -73,7 +73,7 @@ priv fn more(o: Options) -> str {
     for a in o.args { args.push(quote(a)) }
     let limit = num(o,"limit",20)
     let n = std.num.max(limit*2,limit+20)
-    let flags = follow(o,"here,under,near,all,agent,since,role,ignore-case,regex,events,context,group,children,prompts,recent,json")
+    let flags = follow(o,"here,under,near,all,agent,since,role,ignore-case,regex,events,context,session,db,group,children,prompts,recent,json")
     let cmd = "codeagentlog ${o.cmd}"
     if !args.is_empty() { cmd.push(" ${std.text.join(args," ")}") }
     "$cmd$flags --limit $n"
@@ -166,6 +166,8 @@ priv fn right(s: str, width: u64) -> str { "${spaces(sub(width,std.text.char_cou
 priv fn tree(o: Options, c: Catalog) -> str needs { Host } {
     let nodes: Vec<Folder> = [Folder { path: o.base.clone() }]
     let by_path: Map<str,u64> = Map.new()
+    let fold = has(o,"depth") && !o.machine
+    let _ = by_path.insert(o.base.clone(),0)
     let outside: u64 = 0
     for i in 0..c.entries.len() {
         let m = c.entries[i]
@@ -173,6 +175,16 @@ priv fn tree(o: Options, c: Catalog) -> str needs { Host } {
         if owner(c,i) != i || m.end < o.since || dir.is_empty() { continue }
         if !under(dir,o.base) { outside += 1; continue }
         let n = kids(c,m).len()
+        // Entries are newest first. Once a path exists each ancestor has its
+        // newest descendant timestamp; only depth-limited views need rollups.
+        if !fold {
+            if by_path.lookup(dir) is .Some(pos) {
+                if nodes[pos].own_last==0 { nodes[pos].own_last = m.end }
+                if nodes[pos].last==0 { nodes[pos].last = m.end }
+                bump(mut nodes[pos].own,m.agent,n)
+                continue
+            }
+        }
         let index: u64 = 0
         let path = o.base.clone()
         for component in dir[o.base.len()..].clone().split("/") {
@@ -184,14 +196,14 @@ priv fn tree(o: Options, c: Catalog) -> str needs { Host } {
                 nodes.push(Folder { path: path.clone() })
                 let _ = by_path.insert(path.clone(),pos)
             }
-            bump(mut nodes[index].total,m.agent,n)
+            if fold { bump(mut nodes[index].total,m.agent,n) }
             if nodes[index].last < m.end { nodes[index].last = m.end }
             index = by_path.lookup(path) ?? 0
         }
         if nodes[index].last < m.end { nodes[index].last = m.end }
         if nodes[index].own_last < m.end { nodes[index].own_last = m.end }
         bump(mut nodes[index].own,m.agent,n)
-        bump(mut nodes[index].total,m.agent,n)
+        if fold { bump(mut nodes[index].total,m.agent,n) }
     }
     if o.machine {
         let folders: Vec<str> = []

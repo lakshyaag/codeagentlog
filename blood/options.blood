@@ -3,11 +3,13 @@ namespace codeagentlog
 priv const AGENTS: str = "pi,claude,codex,cursor"
 priv const HELP: str = r#"codeagentlog — offline coding-agent history
 
-  ls [PATH]        [--prompts N] [--recent N] [--group agent|folder|none] [--children]
+  ls [PATH]        [--limit N] [--prompts N] [--last-prompts N] [--group agent|folder|none] [--children]
+                   --limit counts sessions; --last-prompts (alias --recent) counts prompts per session
   tree [PATH]      [--depth N]
-  show ID          [--turns A..B|N|N~K | --tail N] [--role LIST] [--chat]
+  show ID          [--turns A..B|A-B|N|N~K|N,M,... | --head N | --tail N] [--role LIST] [--chat]
                    [--tools none|brief|full] [--thinking] [--events] [--max-chars N]
   grep TEXT [PATH] [-i] [--regex] [--role LIST] [--context N] [--events]
+                   [-s ID | --session ID] [--db (Cursor database, including tool results)]
   export ID        [--format atif] [-o FILE] [--no-subagents]
   path ID          Print the transcript path
   doctor           Check log directories, parse errors and skills
@@ -92,11 +94,12 @@ priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fa
         let parts = std.text.splitn(a,"=",2)
         let key = match parts[0] {
             "-o" => "output", "-i" => "ignore-case", "-h" => "help", "-V" => "version",
+            "-s" => "session", "--last-prompts" => "recent",
             _ => std.text.strip_prefix(parts[0],"--") ?? a.clone(),
         }
         let v = ""
-        let numbers = "prompts,recent,depth,limit,tail,max-chars,context"
-        if one_of(key,numbers) || one_of(key,"root,agent,role,group,since,turns,tools,branch,format,output,color") {
+        let numbers = "prompts,recent,depth,limit,tail,head,max-chars,context"
+        if one_of(key,numbers) || one_of(key,"root,agent,role,group,since,turns,tools,branch,format,output,color,session") {
             if parts.len() > 1 { v = parts[1].clone() } else { v = at(argv,i); i += 1 }
             if v.is_empty() { fail Problem { msg: "--$key needs a value" } }
             if one_of(key,numbers) && (std.num.parse_u64(v) ?? std.u64.MAX) > 1000000000000 { fail Problem { msg: "invalid --$key" } }
@@ -118,7 +121,11 @@ priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fa
     let min: u64 = if one_of(o.cmd,"show,path,export,grep") { 1 } else { 0 }
     let max = if one_of(o.cmd,"ls,tree,grep") { min+1 } else { min }
     if o.args.len() < min || o.args.len() > max { fail Problem { msg: "wrong number of arguments for ${o.cmd}; see --help" } }
-    for group in ["here,under,near,all","branch,all-branches,db","tail,turns"] {
+    if has(o,"session") && (o.cmd!="grep" || o.args.len()!=1 || has(o,"here") || has(o,"under") || has(o,"near") || has(o,"all")) {
+        fail Problem { msg:"use grep TEXT --session ID without a folder or scope flag" }
+    }
+    if has(o,"head") && o.cmd!="show" { fail Problem { msg:"--head applies to show; use --limit for ls and grep" } }
+    for group in ["here,under,near,all","branch,all-branches,db","tail,turns,head"] {
         let used = false
         for k in group.split(",") {
             if has(o,k) { if used { fail Problem { msg: "conflicting options: $group" } }; used = true }
@@ -132,6 +139,19 @@ priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fa
     }
     o.agents = pick(opt(o,"agent"),AGENTS).split(",")
     for agent in o.agents { if !one_of(agent,AGENTS) { fail Problem { msg: "unknown agent $agent" } } }
+    if o.cmd=="grep" && has(o,"db") {
+        if has(o,"agent") && opt(o,"agent")!="cursor" { fail Problem { msg:"grep --db only applies to cursor sessions" } }
+        o.agents = ["cursor"]
+    }
+    // A qualified ID never needs another agent's catalog.
+    if !has(o,"agent") && (one_of(o.cmd,"show,export,path") || has(o,"session")) {
+        let query = if o.cmd=="grep" { opt(o,"session") } else { arg(o) }
+        let prefix = at(query.split(":"),0)
+        if query.contains(":") && one_of(prefix,AGENTS) {
+            if has(o,"db") && prefix!="cursor" { fail Problem { msg:"--db only applies to cursor sessions" } }
+            o.agents = [prefix.clone()]
+        }
+    }
     o.since = threshold(opt(o,"since"))?
     let path = if o.cmd == "grep" { at(o.args,1) } else if one_of(o.cmd,"ls,tree") { arg(o) } else { "" }
     let base = pick(path,if o.cmd == "tree" { home.clone() } else { dir.clone() })

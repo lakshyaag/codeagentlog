@@ -62,7 +62,15 @@ priv fn sniff(v: std.json.Value) -> str {
 }
 priv fn parse_log(agent: str, path: str, mtime: i64, metadata_only: bool) -> Session needs { Dates, std.sys.Fs } fails { Problem } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Problem { msg: "cannot read $path" } }
+    parse_bytes(agent,path,mtime,metadata_only,bytes.view_of())
+}
+priv fn parse_bytes(agent: str, path: str, mtime: i64, metadata_only: bool, bytes: [u8]) -> Session needs { Dates, std.sys.Fs } {
     let s = Session { meta: Meta { agent: agent.clone(), path: path.clone() } }
+    if metadata_only {
+        s.meta.large = bytes.len>LARGE_LOG
+        inspect_escapes(mut s.meta,bytes)
+        if s.meta.raw_safe { s.meta.signature = signature(bytes) }
+    }
     let p = Parser {}
     if path.contains("/agent-transcripts/") {
         p.slug = leaf(at(path.split("/agent-transcripts/"),0))
@@ -85,9 +93,9 @@ priv fn parse_log(agent: str, path: str, mtime: i64, metadata_only: bool) -> Ses
     // Split bytes, not strings: invalid UTF-8 in one line must not lose its neighbours.
     let start: u64 = 0
     let pending = false
-    while start < bytes.len() {
-        let end = std.bytes.find_byte(bytes,start,bytes.len(),10)
-        let line = bytes.view_of()[start..end]
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes,start,bytes.len,10)
+        let line = bytes[start..end]
         start = end+1
         if std.bytes.trim_ascii(line).len == 0 { continue }
         if pending { s.meta.bad += 1 }

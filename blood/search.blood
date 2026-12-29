@@ -77,6 +77,7 @@ priv fn search_log(o: Options, re: regex.Matcher, s: Session) -> Vec<Hit> fails 
             role.push(" thinking")
         }
         let .Some(hit) = first else { continue }
+        if has(o,"db") { flags.push("--db") }
         if t.aux { flags.push("--events") }
         if !visible(path,t) { flags.push("--branch ${reveal_branch(path,t)}") }
         let more_hits: u64 = 0
@@ -91,12 +92,10 @@ priv fn search_log(o: Options, re: regex.Matcher, s: Session) -> Vec<Hit> fails 
     }
     move hits
 }
-priv fn report_hits(o: Options, c: Catalog, i: u64, hits: Vec<Hit>) -> str needs { Host } {
-    let m = c.entries[i]
+priv fn report_hits(o: Options, c: Catalog, m: Meta, hits: Vec<Hit>) -> str needs { Host } {
     let id = uid(m)
-    let j = owner(c,i)
-    let dir = folder(o,c.entries[j])
-    let parent = if j==i { "" } else { uid(c.entries[j]) }
+    let parent = if c.ids.contains(parent_uid(m)) { parent_uid(m) } else { "" }
+    let dir = if c.ids.lookup(parent) is .Some(j) { folder(o,c.entries[j]) } else { folder(o,m) }
     let current = c.current == id || (!parent.is_empty() && c.current == parent)
     if o.machine {
         return obj([pair("id",json(id)),pair("cwd",json(dir)),pair("updated",json(iso(m.end))),pair("prompts",json(m.prompts)),
@@ -125,56 +124,140 @@ priv fn report_hits(o: Options, c: Catalog, i: u64, hits: Vec<Hit>) -> str needs
     out.push("\n")
     move out
 }
-priv fn prefilter(path: str, needle: str, re: regex.Matcher, literal: bool) -> bool needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(path) ?? []
-    if literal {
-        if std.bytes.find(bytes,0,bytes.len(),needle) < bytes.len() { return true }
-    } else if re.find_bytes_at(bytes,0).is_some() { return true }
-    // An escaped ASCII character can hide an otherwise literal match.
-    std.bytes.find(bytes,0,bytes.len(),r"\u") < bytes.len()
+// Keep only hit summaries across files. A worker reuses its allocation, and
+// parses a candidate from the same bytes it just checked instead of reopening it.
+priv struct SearchJob { i: u64, path: str, agent: str, end: i64, raw_safe: bool }
+priv struct Matches { i: u64, hits: Vec<Hit> }
+priv fn contains_raw(bytes: [u8], re: regex.Matcher, needle: str, literal: bool) -> bool {
+    if literal { return std.bytes.find(bytes,0,bytes.len,needle)<bytes.len }
+    re.find_bytes_at(bytes,0).is_some()
 }
-// Only the stateless read/filter runs concurrently. Keep ordering, JSON decoding,
-// SQLite and presentation on the caller, and discard each worker's buffer promptly.
-priv fn candidates(paths: Vec<str>, needle: str, re: regex.Matcher, literal: bool) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } {
-    if paths.len()<8 {
-        let results: Vec<bool> = []
-        for path in paths { results.push(prefilter(path,needle,re,literal)) }
-        return move results
+// Large files are probed concurrently in bounded chunks, but parsed serially.
+// Keep the final N-1 bytes so a literal crossing a read boundary is not lost.
+priv fn probe_large(job: SearchJob, re: regex.Matcher, needle: str, literal: bool) -> bool needs { std.sys.Fs } {
+    if !job.raw_safe || needle.len()>262144 { return true }
+    let .Ok(fd) = (try std.sys.Fs.open(job.path,.Read)) else { return true }
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let .Ok(n) = (try std.sys.Fs.read_at(fd,pos,524288,mut chunk)) else { return true }
+        if n==0 { return false }
+        if contains_raw(chunk.view_of(),re,needle,literal) { return true }
+        pos += n
+        let keep = needle.len()-1
+        let offset = sub(chunk.len(),keep)
+        if offset>=keep {
+            chunk.copy_within(0,offset,keep)
+            chunk.truncate(keep)
+        }
     }
-    std.tasks.par_map_dynamic(paths.view_of(),1) { path => prefilter(path,needle,re,literal) }
+}
+priv fn search_batch(jobs: [SearchJob], o: Options, re: regex.Matcher, needle: str, fast: bool, literal: bool) -> Vec<Matches> needs { Dates, std.sys.Fs } {
+    let buf8 = std.bytes.Bytes.new()
+    let found: Vec<Matches> = []
+    for job in jobs {
+        buf8.clear()
+        if (try std.sys.Fs.read_into(job.path,mut buf8)).is_err() { continue }
+        let bytes = buf8.view_of()
+        if fast && job.raw_safe && !contains_raw(bytes,re,needle,literal) { continue }
+        let s = parse_bytes(job.agent,job.path,job.end,false,bytes)
+        let hits = search_log(o,re,s) ?? []
+        if !hits.is_empty() { found.push(Matches { i:job.i, hits:move hits }) }
+    }
+    move found
+}
+priv fn search_files(o: Options, c: Catalog, re: regex.Matcher) -> Vec<Matches> needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    let needle = arg(o)
+    let literal = !has(o,"regex") && !has(o,"ignore-case")
+    let fast = !has(o,"regex") && raw_word(needle)
+    let checks = probes(needle)
+    let jobs: Vec<SearchJob> = []
+    let large: Vec<SearchJob> = []
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        if m.end < o.since || !in_scope(o,c.entries[owner(c,i)]) { continue }
+        let raw_safe = m.raw_safe && (literal || m.ascii)
+        if fast && raw_safe && !possible(m.signature,checks) { continue }
+        let job = SearchJob { i, path:m.path.clone(), agent:m.agent.clone(), end:m.end, raw_safe }
+        if m.large { large.push(move job) } else { jobs.push(move job) }
+    }
+    if fast && !large.is_empty() {
+        let possible_hits = std.tasks.par_map_dynamic(large.view_of(),1) { job => probe_large(job,re,needle,literal) }
+        let candidates: Vec<SearchJob> = []
+        for i in 0..large.len() { if possible_hits[i] { candidates.push(large[i].clone()) } }
+        large = move candidates
+    }
+    if jobs.len()<8 {
+        jobs.append_move(move large)
+        jobs.sort_by { a,b => a.i.cmp(b.i) }
+        return search_batch(jobs.view_of(),o,re,needle,fast,literal)
+    }
+    let stride: u64 = if jobs.len() < 64 { 1 } else { 8 }
+    let starts: Vec<u64> = []
+    let offset: u64 = 0
+    while offset < jobs.len() { starts.push(offset); offset+=stride }
+    let batches = std.tasks.par_map_dynamic(starts.view_of(),1) { start =>
+        let end = std.num.min(jobs.len(),start+stride)
+        search_batch(jobs.view_of()[start..end],o,re,needle,fast,literal)
+    }
+    let out: Vec<Matches> = []
+    for batch in move batches { out.append_move(move batch) }
+    if !large.is_empty() {
+        // Avoid multiplying peak memory by core count on large transcripts.
+        let extra = search_batch(large.view_of(),o,re,needle,fast,literal)
+        out.append_move(move extra)
+        out.sort_by { a,b => a.i.cmp(b.i) }
+    }
+    move out
 }
 priv fn grep(o: Options, c: Catalog) -> str needs { Host, Dates, std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     let .Ok(re) = (try regex.Matcher.compile(pattern(o),regex.CompileOptions {})) else { fail Problem { msg: "invalid or unsupported regular expression" } }
     let needle = arg(o)
-    let literal = !has(o,"regex") && !has(o,"ignore-case")
-    let fast = !needle.is_empty() && !has(o,"regex")
-    for ch in needle.chars() {
-        if ch < 32 || ch >= 127 || ch == 34 || ch == 92 { fast = false }
-    }
     let limit = num(o,"limit",20)
     let total: u64 = 0
+    let skipped: u64 = 0
     let results: Vec<str> = []
-    let indexes: Vec<u64> = []
-    let paths: Vec<str> = []
-    for i in 0..c.entries.len() {
-        let m = c.entries[i]
-        if m.end < o.since || !in_scope(o,c.entries[owner(c,i)]) { continue }
-        indexes.push(i)
-        paths.push(m.path.clone())
-    }
-    let possible = if fast { candidates(paths,needle,re,literal) } else { Vec.filled(paths.len(),true) }
-    for j in 0..indexes.len() {
-        if !possible[j] { continue }
-        let i = indexes[j]
-        let m = c.entries[i]
-        let .Ok(s) = (try read_log(m.agent,m.path,m.end)) else { continue }
+    if has(o,"session") {
+        // Explicit IDs are independent of the current working directory.
+        let m = resolve(o,c)?
+        let s = load(o,m)?
         let hits = search_log(o,re,s)?
-        if hits.is_empty() { continue }
-        total += 1
-        if total<=limit { results.push(report_hits(o,c,i,hits)) }
+        if !hits.is_empty() && s.meta.end>=o.since {
+            total = 1
+            if limit>0 { results.push(report_hits(o,c,s.meta,hits)) }
+        }
+    } else if has(o,"db") {
+        open_cursor(o.db)?
+        defer Host.close()
+        for i in 0..c.entries.len() {
+            let m = c.entries[i]
+            if !in_scope(o,c.entries[owner(c,i)]) { continue }
+            let .Ok(s) = (try cursor_session(m)) else { skipped+=1; continue }
+            if s.meta.end < o.since { continue }
+            let hits = search_log(o,re,s)?
+            if hits.is_empty() { continue }
+            total += 1
+            if total<=limit { results.push(report_hits(o,c,s.meta,hits)) }
+        }
+    } else {
+        let matches = search_files(o,c,re)
+        total = matches.len()
+        for i in 0..std.num.min(limit,total) {
+            let found = matches[i]
+            results.push(report_hits(o,c,c.entries[found.i],found.hits))
+        }
     }
-    if o.machine { return obj([pair("total_sessions",json(total)),pair("sessions",arr(results))]) }
-    if total==0 { return "no matches for ${json(needle)}\n" }
+    if o.machine {
+        let missed = if has(o,"db") { pair("skipped_sessions",json(skipped)) } else { "" }
+        return obj([pair("total_sessions",json(total)),pair("sessions",arr(results)),missed])
+    }
+    if total==0 {
+        results.push("no matches for ${json(needle)}\n")
+        if !has(o,"regex") && (needle.contains("|") || needle.contains(".*")) { results.push("Literal search. Add --regex for patterns.\n") }
+        if !has(o,"session") && !has(o,"all") { results.push("Searched under ${tilde(o,o.base)}. Use --all to include other projects.\n") }
+    }
+    if skipped>0 { results.push("-- $skipped sessions unavailable in Cursor's database\n") }
     if total>limit { results.push("-- $limit of $total sessions shown. more: ${more(o)}\n") }
     std.text.join(results,"")
 }
