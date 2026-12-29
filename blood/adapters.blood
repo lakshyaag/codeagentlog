@@ -90,8 +90,64 @@ priv fn blocks(mut t: Turn, mut p: Parser, v: std.json.Value) {
         }
     }
 }
+priv fn pi_message(mut m: Meta, mut t: Turn, mut p: Parser, msg: std.json.Value) {
+    let role = val(msg,"role")
+    let ts = stamp(field(msg,"timestamp"))
+    if ts != 0 { t.ts = ts }
+    t.kind = "message/$role"
+    let body = field(msg,"content")
+    match role {
+        "user" | "system" | "assistant" => {
+            t.role = role.clone()
+            if !val(msg,"model").is_empty() { m.model = val(msg,"model") }
+            blocks(mut t,mut p,body)
+        },
+        "toolResult" => {
+            let tool = Tool { id:val(msg,"toolCallId"), name:val(msg,"toolName") }
+            result_block(mut t,tool,content(body),status(field(msg,"isError")))
+            images(mut t,body)
+        },
+        "bashExecution" => {
+            let cmd = obj([pair("command",json(val(msg,"command")))])
+            call(mut t,mut p,"","bash",std.json.Value.parse(cmd) ?? .Null)
+            let ok = field(msg,"exitCode").as_i64() == .Some(0) && !flag(msg,"cancelled")
+            result_block(mut t,Tool { name:"bash" },val(msg,"output"),if ok { "ok" } else { "error" })
+            t.role = "bash"
+        },
+        _ => { unknown(mut m,t.kind); event(mut t,"",msg) },
+    }
+}
+priv fn pi_subagent_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
+    let rt = val(v,"recordType")
+    t.kind = rt.clone()
+    if t.ts == 0 { t.ts = stamp(field(v,"ts")) }
+    if m.id.is_empty() { m.id = val(v,"runId") }
+    if m.child.is_empty() { m.child = val(v,"agent") }
+    cwd(mut m,val(v,"cwd"))
+    if !val(v,"model").is_empty() { m.model = val(v,"model") }
+    match rt {
+        "message" => pi_message(mut m,mut t,mut p,v.get("message") ?? v.clone()),
+        "tool_start" => {
+            t.aux = true
+            let name = val(v,"toolName")
+            let arg_text = snippet(val(v,"argsPreview"),120)
+            let summary = if arg_text.is_empty() { name.clone() } else { "$name: $arg_text" }
+            event(mut t,summary,v)
+        },
+        "tool_end" => {
+            t.aux = true
+            event(mut t,val(v,"toolName"),v)
+        },
+        "stderr" => event(mut t,snippet(val(v,"text"),200),v),
+        _ => { unknown(mut m,rt); event(mut t,"",v) },
+    }
+}
 priv fn pi_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
     let ty = t.kind.clone()
+    if ty.is_empty() && !val(v,"recordType").is_empty() {
+        pi_subagent_record(mut m,mut t,mut p,v)
+        return
+    }
     if ty != "session" { t.node = val(v,"id"); t.parent = val(v,"parentId") }
     match ty {
         "session" => {
@@ -119,34 +175,7 @@ priv fn pi_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
             t.role = "custom:${val(v,"customType")}"
             blocks(mut t,mut p,field(v,"content"))
         },
-        "message" => {
-            let msg = field(v,"message")
-            let role = val(msg,"role")
-            let ts = stamp(field(msg,"timestamp"))
-            if ts != 0 { t.ts = ts }
-            t.kind = "message/$role"
-            let body = field(msg,"content")
-            match role {
-                "user" | "system" | "assistant" => {
-                    t.role = role.clone()
-                    if !val(msg,"model").is_empty() { m.model = val(msg,"model") }
-                    blocks(mut t,mut p,body)
-                },
-                "toolResult" => {
-                    let tool = Tool { id:val(msg,"toolCallId"), name:val(msg,"toolName") }
-                    result_block(mut t,tool,content(body),status(field(msg,"isError")))
-                    images(mut t,body)
-                },
-                "bashExecution" => {
-                    let cmd = obj([pair("command",json(val(msg,"command")))])
-                    call(mut t,mut p,"","bash",std.json.Value.parse(cmd) ?? .Null)
-                    let ok = field(msg,"exitCode").as_i64() == .Some(0) && !flag(msg,"cancelled")
-                    result_block(mut t,Tool { name:"bash" },val(msg,"output"),if ok { "ok" } else { "error" })
-                    t.role = "bash"
-                },
-                _ => { unknown(mut m,t.kind); event(mut t,"",msg) },
-            }
-        },
+        "message" => pi_message(mut m,mut t,mut p,field(v,"message")),
         _ => {
             if !one_of(ty,"thinking_level_change,custom,context_edit,usage,label,branch_summary") { unknown(mut m,ty) }
             event(mut t,"",v)
@@ -189,7 +218,7 @@ priv fn claude_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value
             event(mut t,"continued in claude:${m.continued}",v)
         },
         _ => {
-            if !one_of(ty,"last-prompt,mode,permission-mode,atis-latch,file-history-snapshot,file-history-delta,queue-operation,agent-name,cost-state,pr-link,agent-setting,tag,api-request-blob,api-request,session-owner,tools-used,api-request-shape,frame-link,relocated") { unknown(mut m,ty) }
+            if !one_of(ty,"last-prompt,mode,permission-mode,atis-latch,file-history-snapshot,file-history-delta,queue-operation,agent-name,cost-state,pr-link,agent-setting,tag,api-request-blob,api-request,session-owner,tools-used,api-request-shape,frame-link,relocated,agent-color,api-request-route,artifact-autoreact-ledger,artifact-comment-monitor,call-started,fork-context-ref") { unknown(mut m,ty) }
             event(mut t,"",v)
         },
     }
@@ -231,7 +260,7 @@ priv fn codex_item(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) {
         },
         _ => {
             t.role = "event"
-            if ty != "compaction" { unknown(mut m,t.kind) }
+            if !one_of(ty,"compaction,additional_tools,configuration_update") { unknown(mut m,t.kind) }
             event(mut t,"",v)
         },
     }

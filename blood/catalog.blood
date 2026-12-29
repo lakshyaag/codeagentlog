@@ -64,8 +64,10 @@ priv fn check_cache(row: CacheRow) -> Checked needs { std.sys.Fs } {
     let .Ok(info) = (try std.sys.Fs.stat(row.path)) else { return .Failed }
     let side = if row.agent=="claude" && leaf(parent_dir(row.path))=="subagents" {
         file_time(row.path.replace(".jsonl",".meta.json"))
+    } else if row.agent=="pi" && leaf(parent_dir(row.path))=="subagent-artifacts" && row.path.ends_with("_transcript.jsonl") {
+        file_time(row.path.replace("_transcript.jsonl","_meta.json"))
     } else { 0 }
-    let key = "7:${row.agent}:${info.modified.ns}:${info.len}:$side:"
+    let key = "8:${row.agent}:${info.modified.ns}:${info.len}:$side:"
     if row.entry.starts_with(key) {
         if (try std.json.decode<Meta>(row.entry[key.len()..])) is .Ok(m) {
             if m.path==row.path && m.agent==row.agent { return .Hit(move m) }

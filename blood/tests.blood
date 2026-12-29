@@ -81,3 +81,60 @@ test "raw filtering does not hide decoded characters or generated labels" {
     assert raw_word("real-word_3")
     for s in ["v3","pi session","content","block","1e-5","read filename","a/b"] { assert !raw_word(s) }
 }
+
+test "known claude and codex metadata records are not counted as unknown" {
+    provide { Host, Dates } {
+        let cp = Parser {}
+        let cs = Session { meta: Meta { agent: "claude", path: "c.jsonl" } }
+        let claude_types = ["agent-color","api-request-route","artifact-autoreact-ledger","artifact-comment-monitor","call-started","fork-context-ref"]
+        for ty in claude_types {
+            let v = std.json.Value.parse("{\"type\":\"$ty\",\"sessionId\":\"s1\"}")?
+            record(mut cs,mut cp,v)
+        }
+        assert cs.meta.unknown.len() == 0
+        assert cs.turns.len() == 6
+
+        let xp = Parser {}
+        let xs = Session { meta: Meta { agent: "codex", path: "x.jsonl" } }
+        for ty in ["additional_tools","configuration_update"] {
+            let v = std.json.Value.parse("{\"type\":\"response_item\",\"payload\":{\"type\":\"$ty\"}}")?
+            record(mut xs,mut xp,v)
+        }
+        assert xs.meta.unknown.len() == 0
+        assert xs.turns.len() == 2
+    }
+}
+
+test "pi subagent-artifacts transcripts parse messages, events and meta sidecar" {
+    provide { std.sys.MemFs, Dates } {
+        let dir = "/pi/sessions/proj/subagent-artifacts"
+        let transcript = "$dir/run-1_solver_transcript.jsonl"
+        let sidecar = "$dir/run-1_solver_meta.json"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(sidecar,r#"{"runId":"run-1","parentSessionId":"parent-1","agent":"solver","model":"org/m1","task":"solve issue"}"#)?
+        let lines: Vec<str> = [
+            r#"{"version":1,"recordType":"message","runId":"run-1","agent":"solver","cwd":"/work/proj","ts":1794589900723,"timestamp":"2026-11-13T17:11:40.723Z","role":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#,
+            r#"{"version":1,"recordType":"message","runId":"run-1","agent":"solver","cwd":"/work/proj","ts":1794589900890,"timestamp":"2026-11-13T17:11:40.890Z","role":"assistant","model":"m1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"toolCall","id":"c1","name":"search","arguments":{"q":"x"}}]}}"#,
+            r#"{"version":1,"recordType":"tool_start","runId":"run-1","agent":"solver","cwd":"/work/proj","ts":1794589900900,"timestamp":"2026-11-13T17:11:40.900Z","toolCallId":"c1","toolName":"search","argsPreview":"x"}"#,
+            r#"{"version":1,"recordType":"tool_end","runId":"run-1","agent":"solver","cwd":"/work/proj","ts":1794589901000,"timestamp":"2026-11-13T17:11:41.000Z","toolCallId":"c1","toolName":"search","isError":false}"#,
+            r#"{"version":1,"recordType":"message","runId":"run-1","agent":"solver","cwd":"/work/proj","ts":1794589901001,"timestamp":"2026-11-13T17:11:41.001Z","role":"toolResult","message":{"role":"toolResult","toolCallId":"c1","toolName":"search","isError":false,"content":[{"type":"text","text":"ok"}]}}"#,
+            r#"{"version":1,"recordType":"stderr","runId":"run-1","agent":"solver","cwd":"/work/proj","ts":1794589901002,"timestamp":"2026-11-13T17:11:41.002Z","text":"warn"}"#,
+        ]
+        std.sys.write_text(transcript,std.text.join(lines,"\n"))?
+        let s = parse_log("",transcript,0,false)?
+        assert s.meta.agent == "pi"
+        assert s.meta.id == "run-1"
+        assert s.meta.parent == "parent-1"
+        assert s.meta.child == "solver"
+        assert s.meta.title == "solve issue"
+        assert s.meta.cwds.contains("/work/proj")
+        assert s.meta.unknown.len() == 0
+        assert s.turns.len() == 6
+        assert s.turns[0].role == "user"
+        assert s.turns[1].role == "assistant"
+        assert s.turns[2].aux && s.turns[2].kind == "tool_start"
+        assert s.turns[3].aux && s.turns[3].kind == "tool_end"
+        assert s.turns[4].role == "tool"
+        assert s.turns[5].role == "event" && s.turns[5].kind == "stderr"
+    }
+}

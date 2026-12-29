@@ -57,6 +57,7 @@ priv fn sniff(v: std.json.Value) -> str {
         "session" => "pi",
         "session_meta" | "response_item" | "event_msg" | "turn_context" => "codex",
         "turn_ended" => "cursor",
+        "" if !val(v,"recordType").is_empty() => "pi",
         _ => if val(v,"role").is_empty() { "claude" } else { "cursor" },
     }
 }
@@ -89,6 +90,16 @@ priv fn parse_bytes(agent: str, path: str, mtime: i64, metadata_only: bool, byte
             s.meta.spawn = val(info,"toolUseId")
             title(mut s.meta,val(info,"description"),"description")
         }
+    }
+    if (agent == "pi" || agent.is_empty()) && leaf(parent_dir(path)) == "subagent-artifacts" && path.ends_with("_transcript.jsonl") {
+        let raw = std.sys.Fs.read_text(path.replace("_transcript.jsonl","_meta.json")) ?? ""
+        let info = std.json.Value.parse(raw) ?? .Null
+        if !val(info,"runId").is_empty() { s.meta.id = val(info,"runId") }
+        s.meta.parent = val(info,"parentSessionId")
+        s.meta.child = pick(val(info,"agent"),"subagent")
+        if !val(info,"model").is_empty() { s.meta.model = val(info,"model") }
+        let task = val(info,"task")
+        if !task.is_empty() && task != "[prompt redacted]" { title(mut s.meta,snippet(task,120),"description") }
     }
     // Split bytes, not strings: invalid UTF-8 in one line must not lose its neighbours.
     let start: u64 = 0
