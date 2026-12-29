@@ -5,19 +5,19 @@ cd "$(dirname "$0")/.."
 (cd blood && blood check && blood lint && blood test && blood build)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cargo test --locked --test cli --no-run --message-format=json > "$work/build.jsonl"
-deps=()
-for name in regex rusqlite serde_json walkdir; do
-  file=$(jq -r --arg name "$name" 'select(.reason=="compiler-artifact" and .target.name==$name) | .filenames[] | select(endswith(".rlib"))' "$work/build.jsonl" | tail -1)
-  deps+=(--extern "$name=$file")
-done
 work=$(cd "$work" && pwd -P)
-cp -R tests "$work/tests"
+cp -R Cargo.toml Cargo.lock src skills tests "$work/"
 node blood/release.mjs golden > "$work/tests/golden/export_claude.txt"
-CARGO_MANIFEST_DIR="$work" CARGO_BIN_EXE_codeagentlog="$PWD/blood/codeagentlog" \
-  rustc --test --edition 2024 tests/cli.rs -L "dependency=$(dirname "$file")" "${deps[@]}" -o "$work/cli"
+# Let Cargo resolve the complete dependency graph. Swap only the executable
+# in this disposable build, never the user's Rust binary or shared cache.
+cargo test --locked --manifest-path "$work/Cargo.toml" --target-dir "$work/target" \
+  --test cli --no-run --message-format=json-render-diagnostics > "$work/build.jsonl"
+binary=$(jq -ser '.[] | select(.target.name=="codeagentlog" and .executable!=null) | .executable' "$work/build.jsonl")
+suite=$(jq -ser '.[] | select(.target.name=="cli" and .executable!=null) | .executable' "$work/build.jsonl")
+[[ $binary == "$work/target/"* && $suite == "$work/target/"* ]]
+ln -sf "$PWD/blood/codeagentlog" "$binary"
 unset UPDATE_GOLDEN
-"$work/cli" "$@"
+"$suite" "$@"
 if [[ $# == 0 ]]; then
   cargo build --release --locked
   node blood/parity.mjs
