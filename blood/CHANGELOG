@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Parsed `pi` `subagent-artifacts/*_transcript.jsonl` files and `_meta.json` sidecars as linked child sessions, and recognized additional Claude and Codex metadata records (zero unknown record types in `doctor`). #1
+* Ported all 29 end-to-end CLI contract tests into Blood (`blood/cli_tests.blood`) so the Blood test suite runs standalone without Cargo. #1
+
 ## 0.4.0-alpha.1 - 2026-12-29
 
 * Added a standalone Apple Silicon macOS preview of all nine `codeagentlog` commands, including ATIF export, for pi, Claude Code, Codex and Cursor. The stable Rust installers are unchanged. #1

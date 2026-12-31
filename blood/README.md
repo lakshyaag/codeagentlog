@@ -55,14 +55,14 @@ The cache includes a 1 KiB sampled bitset (base64 encoded) for eligible files of
 
 ## Verification
 
-From the repository root, with Rust/Cargo, Bash, jq, sqlite3 and Node 22+:
+From the repository root, with Blood 0.0.26, Clang and SQLite headers/libraries installed (add Rust/Cargo, sqlite3 and Node 22+ for differential parity and benchmarks):
 
 ```sh
 ./blood/test.sh
 CHECK_PERF=1 node blood/bench.mjs
 ```
 
-`test.sh` checks and lints Blood, runs its unit tests, builds the CLI and compiles the existing `tests/cli.rs` against it. Only the expected exporter version in a temporary copy of the ATIF golden changes. `parity.mjs` checks each exporter against its own CLI version and compares the remaining JSON against Rust. It also exercises read-only database access, parallel scans, malformed lines, branch cycles, cache invalidation, invalid inputs and export protection.
+`test.sh` checks and lints Blood, builds the CLI and runs all Blood unit tests (`tests.blood`) and end-to-end CLI contract tests (`cli_tests.blood`, tagged `cli`) against the shared fixtures and golden files in `tests/`. When `Cargo.toml` is present and no filter is passed, it also runs `parity.mjs` to compare structured JSON outputs against Rust and exercise read-only database access, parallel scans, malformed lines, branch cycles, cache invalidation, invalid inputs and export protection.
 
 `bench.mjs [decimal-MB] [sessions] [runs]` generates temporary pi logs with repeated text. Default: 1,600 MB, 400 sessions, five runs per case. It measures median wall time including process startup, validates results, alternates execution order and clears each binary's separate metadata cache before every empty-cache sample. It does **not** evict filesystem pages. Long rare words benefit particularly from the repetitive data; short misses and common hits exercise scans and parsing instead. Try `node blood/bench.mjs 64 2000 7` for many small files.
 

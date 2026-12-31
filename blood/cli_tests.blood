@@ -1,0 +1,634 @@
+namespace codeagentlog
+
+priv struct CliResult { out: str, err: str, ok: bool }
+
+priv fn cli_bin() -> str needs { Host, std.sys.Env, std.sys.Fs } {
+    let bin = std.sys.Env.var("CODEAGENTLOG_BIN") ?? "./codeagentlog"
+    assert (std.sys.Fs.exists(bin) ?? false)
+    canonical(bin)
+}
+
+priv fn fixtures_dir() -> str needs { Host } {
+    canonical("../tests/fixtures")
+}
+
+priv fn golden_dir() -> str needs { Host } {
+    canonical("../tests/golden")
+}
+
+priv fn pin_tree(dir: str, at_ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            pin_tree(path, at_ns)?
+        } else if e.kind == .File {
+            let info = std.sys.Fs.stat(path)?
+            if info.modified.ns != at_ns {
+                std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: at_ns } })?
+            }
+        }
+    }
+}
+
+priv fn pin_cursor_mtimes() needs { Host, std.sys.Fs } fails { std.sys.IoError } {
+    // 2026-10-01T10:30:00Z
+    pin_tree(std.path.join(fixtures_dir(), "cursor"), 1790850600000000000)?
+}
+
+priv fn base_env(home: str, extra: Vec<str>) -> Vec<str> {
+    let env_list: Vec<str> = ["TZ=UTC", "HOME=$home"]
+    for item in extra { env_list.push(item.clone()) }
+    move env_list
+}
+
+priv fn run_raw(args: Vec<str>, extra_env: Vec<str>, cwd: str, home: str) -> CliResult needs { Host, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(cli_bin())
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(base_env(home, extra_env))
+    let res = std.sys.Process.run_status(cmd)?
+    let ok = res.status is .Code { code: 0 }
+    CliResult { out: res.stdout, err: res.stderr, ok }
+}
+
+priv fn run_env(args: Vec<str>, extra_env: Vec<str>) -> CliResult needs { Host, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    pin_cursor_mtimes()?
+    let fx = fixtures_dir()
+    let full: Vec<str> = [
+        "--root", "pi=${std.path.join(fx, "pi")}",
+        "--root", "claude=${std.path.join(fx, "claude")}",
+        "--root", "codex=${std.path.join(fx, "codex")}",
+        "--root", "cursor=${std.path.join(fx, "cursor")}",
+        "--no-cache",
+    ]
+    for a in args { full.push(a.clone()) }
+    run_raw(full, extra_env, "", fx)?
+}
+
+priv fn run_cached(args: Vec<str>, extra_env: Vec<str>) -> CliResult needs { Host, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    pin_cursor_mtimes()?
+    let fx = fixtures_dir()
+    let full: Vec<str> = [
+        "--root", "pi=${std.path.join(fx, "pi")}",
+        "--root", "claude=${std.path.join(fx, "claude")}",
+        "--root", "codex=${std.path.join(fx, "codex")}",
+        "--root", "cursor=${std.path.join(fx, "cursor")}",
+    ]
+    for a in args { full.push(a.clone()) }
+    run_raw(full, extra_env, "", fx)?
+}
+
+priv fn run_cli(args: Vec<str>) -> str needs { Host, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let res = run_env(args, [])?
+    assert res.ok
+    res.out
+}
+
+priv fn normalize_ages(text: str) -> str fails { regex.Refused } {
+    let re = regex.Matcher.compile(r"\((?:now|[0-9]+(?:m|h|d|w|mo|y) ago)\)", regex.CompileOptions {})?
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let .Some(hit) = regex.find_at(re, text, pos) else {
+            out.push(text[pos..])
+            break
+        }
+        out.push(text[pos..hit.lo])
+        out.push("(AGE)")
+        pos = hit.hi
+    }
+    move out
+}
+
+priv fn rust_cargo_version() -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("../Cargo.toml") ?? ""
+    for line in raw.lines() {
+        if line.starts_with("version = \"") && line.ends_with("\"") {
+            let trimmed = std.text.strip_prefix(line, "version = \"") ?? ""
+            return std.text.strip_suffix(trimmed, "\"") ?? ""
+        }
+    }
+    ""
+}
+
+priv fn assert_golden(name: str, actual: str) needs { Host, std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused } {
+    let normalized = normalize_ages(actual)?
+    let path = std.path.join(golden_dir(), "$name.txt")
+    let expected = std.sys.Fs.read_text(path)?
+    if name == "export_claude" {
+        let rust_ver = rust_cargo_version()
+        if !rust_ver.is_empty() {
+            expected = expected.replace("\"version\": \"$rust_ver\"", "\"version\": \"$APP_VERSION\"")
+        }
+    }
+    assert normalized == expected
+}
+
+priv fn create_cursor_db(dir: str) -> str needs { Host } {
+    let path = std.path.join(dir, "state.vscdb")
+    assert Host.open(path, 0) != 0
+    defer Host.close()
+    assert Host.sql("CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)", "", "") >= 0
+    let id = "0199dddd-0000-7000-8000-000000000001"
+    let composer = r#"{"name":"Otter parser fix","fullConversationHeadersOnly":[{"bubbleId":"u1"},{"bubbleId":"a1"},{"bubbleId":"a2"},{"bubbleId":"a3"}]}"#
+    let put = "INSERT INTO cursorDiskKV VALUES (?1, ?2)"
+    assert Host.sql(put, "composerData:$id", composer) >= 0
+    assert Host.sql(put, "bubbleId:$id:u1", r#"{"type":1,"text":"why does the otter parser drop the last line?","createdAt":"2026-10-01T10:00:01Z"}"#) >= 0
+    assert Host.sql(put, "bubbleId:$id:a1", r#"{"type":2,"text":"","thinking":{"text":"check the loop bound"},"createdAt":"2026-10-01T10:00:02Z"}"#) >= 0
+    assert Host.sql(put, "bubbleId:$id:a2", r#"{"type":2,"text":"","createdAt":"2026-10-01T10:00:03Z","toolFormerData":{"name":"read_file_v2","status":"completed","toolCallId":"tool_1","params":"{\"targetFile\":\"/work/proj/src/otter.rs\"}","result":"{\"contents\":\"for i in 0..n - 1 {\"}"}}"#) >= 0
+    assert Host.sql(put, "bubbleId:$id:a3", r#"{"type":2,"text":"","createdAt":"2026-10-01T10:00:04Z"}"#) >= 0
+    move path
+}
+
+@tag("cli")
+test "cli: version matches package version" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["--version"])?
+        assert out == "codeagentlog $APP_VERSION (Blood)\n"
+    }
+}
+
+@tag("cli")
+test "cli: ls groups by agent with titles and children" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["ls", "/work/proj", "--prompts", "2"])?
+        assert_golden("ls", out)?
+        assert out.contains("\"Benchmark variant planning\"  (session_info)")
+        assert out.contains("\"Dataset sync flow\"  (ai-title)")
+        assert out.contains("\"Reward grader design\"  (thread_name)")
+        assert out.contains("+1 children (general-purpose×1)")
+        assert out.contains("+1 children (guardian×1)")
+    }
+}
+
+@tag("cli")
+test "cli: ls scopes" {
+    provide { std.sys.Host, Host } {
+        assert !run_cli(["ls", "/work/proj", "--here"])?.contains("codex:")
+        assert run_cli(["ls", "/work/proj/sub", "--here"])?.contains("codex:0199cccc")
+        assert run_cli(["ls", "/work/proj/sub/deeper", "--near"])?.contains("pi:0199aaaa")
+        assert run_cli(["ls", "/elsewhere"])?.starts_with("no sessions in /elsewhere")
+    }
+}
+
+@tag("cli")
+test "cli: ls limit footer and current marker" {
+    provide { std.sys.Host, Host } {
+        let res = run_env(["ls", "/work", "--limit", "1"], ["PI_SESSION_ID=0199aaaa-0000-7000-8000-000000000001"])?
+        assert res.ok
+        assert res.out.contains("-- showing 1 of 4. more: codeagentlog ls /work --limit 21")
+        let full = run_env(["ls", "/work"], ["PI_SESSION_ID=0199aaaa-0000-7000-8000-000000000001"])?
+        assert full.out.contains("(current)")
+    }
+}
+
+@tag("cli")
+test "cli: show pi follows active branch" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["show", "pi:0199aaaa"])?
+        assert_golden("show_pi", out)?
+        assert !out.contains("walruses")
+        assert out.contains("## [7] assistant")
+        assert out.contains("-- 1 other branches: --branch e5 | --all-branches")
+        assert out.contains("[thinking, 24 chars]")
+
+        let all = run_cli(["show", "pi:0199aaaa", "--all-branches", "--thinking"])?
+        assert all.contains("## [6] assistant · 10:00:04")
+        assert all.contains("## [7] assistant · 10:00:05 · branches from [5]")
+        assert all.contains("secret plan about zebras")
+
+        let branch = run_cli(["show", "pi:0199aaaa", "--branch", "e5"])?
+        assert branch.contains("walruses") && !branch.contains("Two files found")
+    }
+}
+
+@tag("cli")
+test "cli: show claude merges split messages and links children" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["show", "claude:1111"])?
+        assert_golden("show_claude", out)?
+        assert out.contains("## [3] assistant")
+        assert out.contains("  → Bash {\"command\":\"ls\"}\n  → Agent")
+        assert out.contains("→ child claude:11111111-2222-4333-8444-555555555555/abc123")
+        assert out.contains("## [4] tool · Bash · ok")
+    }
+}
+
+@tag("cli")
+test "cli: show codex hides event stream by default" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["show", "codex:0199cccc-0000-7000-8000-000000000001"])?
+        assert_golden("show_codex", out)?
+        assert !out.contains("penguins")
+        assert out.contains("# title \"Reward grader design\" (thread_name)")
+        assert out.contains("[reasoning, encrypted]")
+
+        let events = run_cli(["show", "codex:0199cccc-0000-7000-8000-000000000001", "--events"])?
+        assert events.contains("## [10] event")
+        assert events.contains("penguins")
+    }
+}
+
+@tag("cli")
+test "cli: show paginates and cuts oversized records" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["show", "claude:1111", "--max-chars", "300"])?
+        assert out.contains("-- truncated at 300 chars")
+        let next = ""
+        for line in out.lines() {
+            if (try std.text.split_once(line, "next: ")) is .Ok(parts) { next = parts.after.clone() }
+        }
+        assert next.starts_with("codeagentlog show claude:11111111-2222-4333-8444-555555555555 --turns ")
+        assert next.ends_with("--max-chars 300")
+
+        let tiny = run_cli(["show", "claude:1111", "--turns", "3", "--max-chars", "40"])?
+        assert tiny.contains("chars omitted; full: codeagentlog show claude:11111111-2222-4333-8444-555555555555 --turns 3 --tools full --max-chars 0")
+    }
+}
+
+@tag("cli")
+test "cli: show tools modes" {
+    provide { std.sys.Host, Host } {
+        let none = run_cli(["show", "pi:0199aaaa", "--tools", "none"])?
+        assert !none.contains("## [5] tool") && !none.contains("→ bash")
+        let full = run_cli(["show", "pi:0199aaaa", "--tools", "full"])?
+        assert full.contains("    a.txt\n    b.txt")
+    }
+}
+
+@tag("cli")
+test "cli: show accepts raw paths" {
+    provide { std.sys.Host, Host } {
+        let path = std.path.join(fixtures_dir(), "codex/sessions/2026/10/03/rollout-2026-10-03T08-00-05-0199cccc-0000-7000-8000-000000000002.jsonl")
+        let out = run_cli(["show", path])?
+        assert out.contains("# guardian of codex:0199cccc-0000-7000-8000-000000000001")
+    }
+}
+
+@tag("cli")
+test "cli: grep reports hidden hits with reveal commands" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["grep", "zebras", "/work"])?
+        assert out.contains("[4] assistant thinking:")
+        assert out.contains("→ codeagentlog show pi:0199aaaa-0000-7000-8000-000000000001 --turns 4 --thinking")
+
+        let walrus = run_cli(["grep", "walrus", "/work"])?
+        assert_golden("grep_walrus", walrus)?
+        assert walrus.contains("--turns 6 --branch e5")
+        assert walrus.contains("child of claude:11111111-2222-4333-8444-555555555555")
+
+        assert run_cli(["grep", "penguins", "/work"])?.starts_with("no matches")
+        assert run_cli(["grep", "penguins", "/work", "--events"])?.contains("--turns 10 --events")
+    }
+}
+
+@tag("cli")
+test "cli: grep options" {
+    provide { std.sys.Host, Host } {
+        assert run_cli(["grep", "ZEBRAS", "/work"])?.starts_with("no matches")
+        assert run_cli(["grep", "ZEBRAS", "/work", "-i"])?.contains("zebras")
+        assert run_cli(["grep", r"grad(er|e)\b", "/work", "--regex"])?.contains("codex:")
+        let roles = run_cli(["grep", "sync", "/work", "--role", "assistant"])?
+        assert roles.contains("[7] assistant") && !roles.contains("[2] user")
+    }
+}
+
+@tag("cli")
+test "cli: ids resolve by prefix and report ambiguity" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["path", "0199aaaa"])?
+        assert std.text.trim_end(out).ends_with("0199aaaa-0000-7000-8000-000000000001.jsonl")
+        let amb = run_env(["path", "codex:0199cccc"], [])?
+        assert !amb.ok && amb.err.contains("ambiguous (2 matches)")
+        let miss = run_env(["path", "nope"], [])?
+        assert !miss.ok && miss.err.contains("no session matches")
+    }
+}
+
+@tag("cli")
+test "cli: tree counts roots and children" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["tree", "/work"])?
+        let stable = ""
+        for line in out.lines() {
+            if !line.starts_with("--") {
+                if (try std.text.rsplit_once(std.text.trim_end(line), " ")) is .Ok(parts) {
+                    stable.push("${std.text.trim_end(parts.before)}\n")
+                    continue
+                }
+            }
+            stable.push("$line\n")
+        }
+        assert_golden("tree", stable)?
+        assert out.contains("1+1")
+    }
+}
+
+@tag("cli")
+test "cli: doctor counts unknown records" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["doctor"])?
+        assert out.contains("unknown record types: mystery_record×1")
+        assert out.contains("files 2  sessions 1  children 1")
+    }
+}
+
+@tag("cli")
+test "cli: json output parses" {
+    provide { std.sys.Host, Host } {
+        let cmds: Vec<Vec<str>> = [
+            ["ls", "/work", "--json"],
+            ["show", "pi:0199aaaa", "--json"],
+            ["grep", "sync", "/work", "--json"],
+            ["tree", "/work", "--json"],
+            ["doctor", "--json"],
+            ["path", "pi:0199aaaa", "--json"],
+            ["guide", "--json"],
+        ]
+        for args in cmds {
+            let out = run_cli(args)?
+            let _ = std.json.Value.parse(out)?
+        }
+    }
+}
+
+@tag("cli")
+test "cli: cache round trip matches fresh parse" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cal-cache")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let first = run_cached(["ls", "/work"], ["XDG_CACHE_HOME=$dir"])?
+        let second = run_cached(["ls", "/work"], ["XDG_CACHE_HOME=$dir"])?
+        assert first.ok && second.ok
+        assert std.sys.Fs.exists(std.path.join(dir, "codeagentlog/meta.sqlite"))?
+        assert first.out == second.out
+        assert first.out == run_cli(["ls", "/work"])?
+    }
+}
+
+@tag("cli")
+test "cli: show chat role and around" {
+    provide { std.sys.Host, Host } {
+        let chat = run_cli(["show", "claude:1111", "--chat"])?
+        assert chat.contains("## [2] user") && chat.contains("## [7] assistant")
+        assert !chat.contains("## [3]") && !chat.contains("## [4] tool") && !chat.contains("· attachment")
+
+        let roles = run_cli(["show", "pi:0199aaaa", "--role", "user,bash"])?
+        assert roles.contains("## [3] user") && roles.contains("## [10] bash") && !roles.contains("## [4] assistant")
+
+        let tail = run_cli(["show", "claude:1111", "--chat", "--tail", "1"])?
+        assert tail.contains("## [7] assistant") && !tail.contains("## [2] user")
+
+        let around = run_cli(["show", "pi:0199aaaa", "--turns", "4~1"])?
+        assert around.contains("## [3]") && around.contains("## [5]") && !around.contains("## [7]")
+    }
+}
+
+@tag("cli")
+test "cli: last shortcut skips current session" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cal-last")?
+        defer tmp.close_quiet()
+        let root_dir = tmp.path()
+        let project_raw = std.path.join(root_dir, "project")
+        let sessions = std.path.join(root_dir, "pi/sessions/proj")
+        std.sys.Fs.make_dir_all(project_raw)?
+        std.sys.Fs.make_dir_all(sessions)?
+        let project = canonical(project_raw)
+        let older = obj([pair("type", json("session")), pair("id", json("older")), pair("cwd", json(project)), pair("timestamp", json("2026-10-01T10:01:00Z"))])
+        let newer = obj([pair("type", json("session")), pair("id", json("newer")), pair("cwd", json(project)), pair("timestamp", json("2026-10-01T10:02:00Z"))])
+        std.sys.write_text(std.path.join(sessions, "older.jsonl"), "$older\n")?
+        std.sys.write_text(std.path.join(sessions, "newer.jsonl"), "$newer\n")?
+        let args: Vec<str> = [
+            "--no-cache",
+            "--root", "pi=${std.path.join(root_dir, "pi")}",
+            "--root", "claude=${std.path.join(root_dir, "claude")}",
+            "--root", "codex=${std.path.join(root_dir, "codex")}",
+            "--root", "cursor=${std.path.join(root_dir, "cursor")}",
+            "path", "@last:pi",
+        ]
+        let r1 = run_raw(args, [], project, root_dir)?
+        assert r1.ok && r1.out.contains("newer.jsonl")
+        let r2 = run_raw(args, ["PI_SESSION_ID=newer"], project, root_dir)?
+        assert r2.ok && r2.out.contains("older.jsonl")
+    }
+}
+
+@tag("cli")
+test "cli: ls recent prompts" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["ls", "/work/proj", "--recent", "1", "--agent", "codex"])?
+        assert out.contains("last: design the reward grader")
+        assert !out.contains("AGENTS.md")
+    }
+}
+
+@tag("cli")
+test "cli: grep suggests show command and marks current" {
+    provide { std.sys.Host, Host } {
+        let res = run_env(["grep", "sync", "/work"], ["CLAUDE_CODE_SESSION_ID=11111111-2222-4333-8444-555555555555"])?
+        assert res.ok
+        assert res.out.contains("(current)")
+        assert res.out.contains("→ codeagentlog show claude:11111111-2222-4333-8444-555555555555 --turns 2~5")
+    }
+}
+
+@tag("cli")
+test "cli: grep ignores bookkeeping ids" {
+    provide { std.sys.Host, Host } {
+        assert run_cli(["grep", "11111111-2222", "/work"])?.starts_with("no matches")
+    }
+}
+
+@tag("cli")
+test "cli: color only when asked or on a terminal" {
+    provide { std.sys.Host, Host } {
+        assert !run_cli(["ls", "/work"])?.contains("\x1b")
+        assert run_cli(["ls", "/work", "--color", "always"])?.contains("\x1b[")
+        assert !run_cli(["ls", "/work", "--color", "always", "--json"])?.contains("\x1b")
+    }
+}
+
+@tag("cli")
+test "cli: show cursor unwraps prompts and links subagents" {
+    provide { std.sys.Host, Host } {
+        let cursor_id = "cursor:0199dddd-0000-7000-8000-000000000001"
+        let out = run_cli(["show", "cursor:0199dddd"])?
+        assert_golden("show_cursor", out)?
+        assert out.contains("# $cursor_id · /work/proj")
+        assert out.contains("## [1] user · 10:00:00\nwhy does the otter parser drop the last line?\n")
+        assert out.contains("<attached_files>src/otter.rs</attached_files>\nadd a test for it")
+        assert out.contains("· turn_ended: error: User aborted request")
+        assert out.contains("# 2026-10-01 10:00 → 10:30")
+        assert out.contains("# timestamps, thinking, tool results: codeagentlog show $cursor_id --db")
+        assert out.contains("#   $cursor_id/0199dddd-0000-7000-8000-000000000002 (subagent")
+
+        let ls_out = run_cli(["ls", "/work/proj", "--agent", "cursor"])?
+        assert ls_out.contains("+1 children (subagent×1)")
+        let cur = run_env(["ls", "/work/proj", "--agent", "cursor"], ["CURSOR_CONVERSATION_ID=0199dddd-0000-7000-8000-000000000001"])?
+        assert cur.out.contains("(current)")
+    }
+}
+
+@tag("cli")
+test "cli: show cursor db reads the full conversation" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cal-cursor")?
+        defer tmp.close_quiet()
+        let db = create_cursor_db(tmp.path())
+        let db_env: Vec<str> = ["CODEAGENTLOG_CURSOR_DB=$db"]
+
+        let full = run_env(["show", "cursor:0199dddd", "--db", "--thinking", "--tools", "full"], db_env)?
+        assert full.ok
+        assert full.out.contains("# title \"Otter parser fix\" (cursor-db)")
+        assert full.out.contains("# from Cursor's database")
+        assert full.out.contains("## [1] user · 10:00:01")
+        assert full.out.contains("check the loop bound")
+        assert full.out.contains("→ read_file_v2")
+        assert full.out.contains("## [4] tool · read_file_v2 · ok · 10:00:03\n  ← 1 lines, 19 chars\n    for i in 0..n - 1 {")
+        assert !full.out.contains("## [5]")
+
+        let ev = run_env(["show", "cursor:0199dddd", "--db", "--events"], db_env)?
+        assert ev.ok && ev.out.contains("## [5] assistant")
+
+        let paged = run_env(["show", "cursor:0199dddd", "--db", "--max-chars", "120"], db_env)?
+        assert paged.ok
+        let has_next = false
+        for line in paged.out.lines() {
+            if line.contains("next: codeagentlog show") && line.contains(" --db") { has_next = true }
+        }
+        assert has_next
+
+        let wrong = run_env(["show", "claude:1111", "--db"], db_env)?
+        assert !wrong.ok && wrong.err.contains("--db only applies to cursor sessions")
+
+        let missing = run_env(["show", "cursor:0199dddd", "--db"], ["CODEAGENTLOG_CURSOR_DB=/nonexistent.vscdb"])?
+        assert !missing.ok && missing.err.contains("Cursor's database not found")
+    }
+}
+
+@tag("cli")
+test "cli: setup writes only with approval" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cal-setup")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(home, ".claude"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".codex"))?
+        let claude = std.path.join(home, ".claude/skills/codeagentlog/SKILL.md")
+        let shared = std.path.join(home, ".agents/skills/codeagentlog/SKILL.md")
+
+        let plan = run_raw(["setup"], [], "", home)?
+        assert plan.ok
+        assert plan.out.contains("create   ~/.claude/skills/codeagentlog/SKILL.md  (Claude Code)")
+        assert plan.out.contains("create   ~/.agents/skills/codeagentlog/SKILL.md  (Codex)")
+        assert plan.out.contains("Nothing was written") && plan.out.contains("codeagentlog setup --yes")
+        assert !std.sys.Fs.exists(claude)? && !std.sys.Fs.exists(shared)?
+
+        let applied = run_raw(["setup", "--yes"], [], "", home)?
+        assert applied.ok
+        let skill = std.sys.Fs.read_text(claude)?
+        assert skill.starts_with("---\nname: codeagentlog\n")
+        assert std.sys.Fs.read_text(shared)? == skill
+        assert skill.ends_with(run_cli(["guide"])?)
+        let up_to_date = run_raw(["setup"], [], "", home)?
+        assert up_to_date.ok && up_to_date.out.contains("installed and up to date")
+
+        std.sys.write_text(shared, "old")?
+        let outdated = run_raw(["setup"], [], "", home)?
+        assert outdated.ok && outdated.out.contains("update   ~/.agents/skills/codeagentlog/SKILL.md")
+
+        let rm_plan = run_raw(["setup", "--remove"], [], "", home)?
+        assert rm_plan.ok && rm_plan.out.contains("Nothing was written")
+        assert std.sys.Fs.exists(claude)?
+        let rm_yes = run_raw(["setup", "--remove", "--yes"], [], "", home)?
+        assert rm_yes.ok
+        assert !std.sys.Fs.exists(claude)? && !std.sys.Fs.exists(shared)?
+    }
+}
+
+@tag("cli")
+test "cli: export claude atif with subagent" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["export", "claude:11111111"])?
+        assert_golden("export_claude", out)?
+        let v = std.json.Value.parse(out)?
+        assert val(v, "schema_version") == "ATIF-v1.8"
+        assert val(field(v, "agent"), "name") == "claude-code"
+        let steps = list(field(v, "steps"))
+        assert val(steps[0], "source") == "user"
+        let calls = list(field(steps[1], "tool_calls"))
+        let results = list(field(field(steps[1], "observation"), "results"))
+        assert val(calls[0], "tool_call_id") == "toolu_1"
+        assert val(results[0], "source_call_id") == "toolu_1"
+        assert val(field(calls[1], "arguments"), "description") == "Inspect datasets"
+        let refs = list(field(results[1], "subagent_trajectory_ref"))
+        assert val(refs[0], "trajectory_id") == "claude:11111111-2222-4333-8444-555555555555/abc123"
+        let subs = list(field(v, "subagent_trajectories"))
+        assert val(subs[0], "trajectory_id") == "claude:11111111-2222-4333-8444-555555555555/abc123"
+        let sub_steps = list(field(subs[0], "steps"))
+        assert val(sub_steps[1], "message") == "Datasets look fine: walrus-free."
+        for i in 0..steps.len() {
+            assert field(steps[i], "step_id").as_u64() == .Some(i + 1)
+        }
+    }
+}
+
+@tag("cli")
+test "cli: export pi follows branch and marks deterministic steps" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["export", "pi:0199aaaa"])?
+        assert !out.contains("walruses")
+        assert out.contains("secret plan about zebras")
+        let v = std.json.Value.parse(out)?
+        let steps = list(field(v, "steps"))
+        let calls = list(field(steps[1], "tool_calls"))
+        let results = list(field(field(steps[1], "observation"), "results"))
+        assert val(calls[0], "tool_call_id") == "call_1"
+        assert val(results[0], "source_call_id") == "call_1"
+        let found_bash = false
+        for step in steps {
+            if val(field(field(step, "extra"), "codeagentlog"), "kind") == "bash_execution" {
+                found_bash = true
+                assert field(step, "llm_call_count").as_u64() == .Some(0)
+                assert field(step, "model_name").is_null() && field(step, "reasoning_content").is_null()
+                let obs = list(field(field(step, "observation"), "results"))
+                assert val(obs[0], "content") == "clean"
+            }
+        }
+        assert found_bash
+        assert val(field(field(v, "extra"), "codeagentlog"), "branch") == "e9"
+
+        let all = run_cli(["export", "pi:0199aaaa", "--all-branches"])?
+        assert all.contains("walruses")
+        let all_v = std.json.Value.parse(all)?
+        assert field(field(field(all_v, "extra"), "codeagentlog"), "branch").is_null()
+    }
+}
+
+@tag("cli")
+test "cli: export atif to file and without subagents" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cal-export")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "nested/trajectory.json")
+        let out = run_cli(["export", "claude:11111111", "--no-subagents", "-o", path.clone()])?
+        assert out.starts_with("wrote ")
+        let text = std.sys.Fs.read_text(path)?
+        let v = std.json.Value.parse(text)?
+        assert field(v, "subagent_trajectories").is_null()
+        assert !text.contains("subagent_trajectory_ref")
+    }
+}
+
+@tag("cli")
+test "cli: export cursor embeds child sessions" {
+    provide { std.sys.Host, Host } {
+        let out = run_cli(["export", "cursor:0199dddd"])?
+        let v = std.json.Value.parse(out)?
+        let subs = list(field(v, "subagent_trajectories"))
+        assert val(subs[0], "trajectory_id") == "cursor:0199dddd-0000-7000-8000-000000000001/0199dddd-0000-7000-8000-000000000002"
+        assert out.contains("subagent_trajectory_ref")
+    }
+}
