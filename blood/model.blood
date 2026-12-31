@@ -9,6 +9,7 @@ priv extern service Host {
     fn date(ms: i64, utc: i32, mut out: [u8]) -> u64 = "cal_date"
     fn real(path: [u8], mut out: [u8]) -> u64 = "cal_real"
     fn macos() -> i32 = "cal_macos"
+    fn windows() -> i32 = "cal_windows"
     fn tty(fd: i32) -> i32 = "cal_tty"
     fn confirm() -> i32 = "cal_confirm"
     fn page(cmd: [u8], text: [u8]) -> i32 = "cal_page"
@@ -139,14 +140,40 @@ priv fn age(ms: i64) -> str needs { Host } {
     if d < 31536000 { return "${d/2592000}mo" }
     "${d/31536000}y"
 }
+priv fn slash(path: str) -> str { path.replace("\\", "/") }
+priv fn is_drive(path: str) -> bool { path.len() >= 2 && path.byte(1) == 58 }
+priv fn is_abs_path(path: str) -> bool {
+    path.starts_with("/") || (is_drive(path) && (path.len() == 2 || path.byte(2) == 47 || path.byte(2) == 92))
+}
+priv fn join_path(a: str, b: str) -> str {
+    let left = slash(a)
+    let right = slash(b)
+    if left.is_empty() { return move right }
+    if left.ends_with("/") { "$left$right" } else { "$left/$right" }
+}
+priv fn norm_path(path: str) -> str {
+    let s = slash(path)
+    if is_drive(s) {
+        let drive = s[0..2].clone()
+        let rest = std.path.normalize(if s.len() > 2 { s[2..].clone() } else { "/" })
+        return "$drive$rest"
+    }
+    std.path.normalize(s)
+}
 priv fn canonical(path: str) -> str needs { Host } {
     let bytes: Vec<u8> = Vec.filled(4096,0)
     let n = Host.real(path,mut bytes.items.slice_mut(0,4096))
-    if n == 0 { return std.path.normalize(path) }
-    std.text.from_utf8_slice(bytes.view_of()[0..n]) ?? path.clone()
+    if n == 0 { return norm_path(path) }
+    slash(std.text.from_utf8_slice(bytes.view_of()[0..n]) ?? path.clone())
 }
-priv fn parent_dir(path: str) -> str { std.path.parent(path) ?? "" }
-priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
+priv fn parent_dir(path: str) -> str {
+    let s = slash(path)
+    if s.len() == 3 && is_drive(s) && s.byte(2) == 47 { return "" }
+    let p = std.path.parent(s) ?? ""
+    if p.len() == 2 && is_drive(p) { return "$p/" }
+    move p
+}
+priv fn leaf(path: str) -> str { std.path.file_name(slash(path)) ?? "" }
 priv fn sql_text(query: str, key: str) -> str needs { Host } {
     row_text(Host.sql(query,key,""))
 }

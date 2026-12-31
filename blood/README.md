@@ -30,7 +30,7 @@ From the repository root, with Blood 0.0.26, Clang and SQLite headers/libraries 
 ./blood/codeagentlog ls --recent 2
 ```
 
-The executable doesn't call Rust, Cargo, Node or the SQLite CLI. `host.c` binds system SQLite, local dates, path resolution and terminal operations. Tested on Apple Silicon macOS; uses POSIX APIs, not a Windows build. The root Cargo release workflow still packages Rust.
+The executable doesn't call Rust, Cargo, Node or the SQLite CLI. `host.c` binds system SQLite (`libsqlite3` on macOS/Linux, `winsqlite3` on Windows), local dates, path resolution and terminal operations. Tested on Apple Silicon macOS and Windows x86-64 (experimental in Blood `0.x`). The root Cargo release workflow still packages Rust.
 
 The metadata cache uses a separate `blood_v1` table in `codeagentlog/meta.sqlite`. Use `--no-cache` to skip it. `setup` previews changes unless confirmed interactively or invoked with `--yes`. The standalone binary embeds the shared agent instructions in `skill.blood` followed by tips specific to this implementation.
 

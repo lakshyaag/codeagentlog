@@ -189,7 +189,7 @@ priv fn tree(o: Options, c: Catalog) -> str needs { Host } {
         let path = o.base.clone()
         for component in dir[o.base.len()..].clone().split("/") {
             if component.is_empty() { continue }
-            path = std.path.join(path,component)
+            path = join_path(path,component)
             if !by_path.contains(path) {
                 let pos = nodes.len()
                 nodes[index].children.push(pos)

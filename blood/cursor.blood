@@ -11,8 +11,8 @@ priv fn slugify(path: str) -> str {
 }
 priv fn evidence(mut p: Parser, v: std.json.Value) {
     if v.as_str() is .Some(path) {
-        if !path.starts_with("/") { return }
-        let dir = path.clone()
+        if !is_abs_path(path) { return }
+        let dir = slash(path)
         while dir.len() > 1 {
             if slugify(dir) == p.slug { p.dirs = [dir.clone()]; p.slug = ""; break }
             dir = parent_dir(dir)
@@ -33,13 +33,13 @@ priv fn probe(dir: str, slug: str, depth: u64) -> str needs { std.sys.Fs } {
     for e in entries {
         if e.kind != .Dir { continue }
         let part = slugify(e.name)
-        if part == slug { return std.path.join(dir,e.name) }
+        if part == slug { return join_path(dir,e.name) }
         if slug.starts_with("$part-") { options.push(e.name.clone()) }
     }
     options.sort_by { a,b => b.len().cmp(a.len()) }
     for name in options {
         let tail = std.text.strip_prefix(slug,"${slugify(name)}-") ?? ""
-        let found = probe(std.path.join(dir,name),tail,depth+1)
+        let found = probe(join_path(dir,name),tail,depth+1)
         if !found.is_empty() { return found.clone() }
     }
     ""
@@ -173,7 +173,8 @@ priv fn cursor_value(key: str) -> std.json.Value needs { Host } {
 priv fn open_cursor(path: str) needs { Host, std.sys.Fs } fails { Problem } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Problem { msg: "Cursor's database not found at $path (set CODEAGENTLOG_CURSOR_DB)" } }
     let encoded = canonical(path).replace("%","%25").replace("?","%3f").replace("#","%23")
-    if Host.open("file:$encoded?immutable=1",1) == 0 { fail Problem { msg: "cannot open Cursor's database" } }
+    let uri = if encoded.starts_with("/") { "file:$encoded?immutable=1" } else { "file:///$encoded?immutable=1" }
+    if Host.open(uri,1) == 0 { fail Problem { msg: "cannot open Cursor's database" } }
 }
 priv fn database(m: Meta, path: str) -> Session needs { Host, std.sys.Fs } fails { Problem } {
     if m.agent != "cursor" { fail Problem { msg: "--db only applies to cursor sessions" } }
