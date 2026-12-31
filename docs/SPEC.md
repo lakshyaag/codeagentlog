@@ -1,6 +1,6 @@
 # codeagentlog — SPEC v0
 
-A small, read-only Rust CLI that lets **any coding agent (or human)** find and read past
+A small, read-only CLI (written in Blood) that lets **any coding agent (or human)** find and read past
 conversations from **pi, Codex, Claude Code, and Cursor**, organized by folder and agent.
 
 ## Motivation
@@ -463,28 +463,37 @@ Record types observed (counts across all files):
   match against rendered turn text.
 - Target: `ls`/`tree` < 100ms warm; `grep` over ~1.6GB < 2s cold-ish on a laptop.
 
-## Crates
+## Dependencies
 
-`clap` (derive), `serde`, `serde_json`, `rusqlite` (bundled), `rayon`, `walkdir`, `memchr`, `regex`,
-`jiff`, `directories`, `anyhow`. Nothing else without a reason.
+Blood standard library (`std`), `regex` Blood package, and a small C shim (`host.c`) binding system
+SQLite (`libsqlite3` on macOS/Linux, `winsqlite3` on Windows), local dates, path resolution, and
+terminal operations.
 
 ## Layout
 
 ```
 codeagentlog/
-  Cargo.toml
+  package.blood               Blood package manifest & platform FFI links
+  host.c                      portable C shim (SQLite, dates, realpath, tty/pager)
   docs/SPEC.md                this design
-  src/main.rs                 clap wiring
-  src/model.rs                Agent, SessionMeta, Turn, Block, Role, SessionRef
-  src/scope.rs                canonicalize, here/under/near/all
-  src/ids.rs                  namespaced id parse/resolve/shorten
-  src/cache.rs                meta.sqlite
-  src/render/{text,json}.rs   tree/ls/show/grep renderers, truncation + footers
-  src/cmd/{tree,ls,show,grep,path,doctor,setup,guide}.rs
-  skills/codeagentlog/SKILL.md the agent skill `setup` installs and `guide` prints
-  src/adapters/{mod,pi,claude,codex,cursor,cursor_db}.rs
-  tests/fixtures/{pi,claude,codex,cursor}/*.jsonl   small synthetic samples
-  tests/*.rs                  golden-output tests per adapter + per command
+  main.blood                  CLI entry point & command dispatch
+  options.blood               CLI flags & environment/default path resolution
+  model.blood                 core types, IDs, canonical paths, JSON helpers
+  parse.blood                 JSONL parsing & text utilities
+  adapters.blood              pi, Claude Code, and Codex adapters
+  branches.blood              pi branch tree & turn selection
+  cursor.blood                Cursor transcripts & read-only state.vscdb adapter
+  catalog.blood               discovery, SQLite metadata cache (blood_v1), linking
+  filter.blood                scope (here/under/near/all) & turn/role filters
+  list.blood                  ls, tree, doctor
+  show.blood                  show renderer & truncation footers
+  search.blood                grep (cached signatures, parallel scan, --db)
+  export.blood                ATIF-v1.8 trajectory export
+  setup.blood, skill.blood    setup & guide commands + embedded agent skill
+  skills/codeagentlog/SKILL.md reference copy of the agent skill
+  tests/fixtures/{pi,claude,codex,cursor}/  synthetic session samples
+  tests/golden/*.txt          golden CLI outputs
+  tests.blood, cli_tests.blood unit + end-to-end CLI contract tests
 ```
 
 ## Milestones

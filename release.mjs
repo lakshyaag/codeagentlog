@@ -1,6 +1,5 @@
-// Run from any directory. Preparation edits local files only; CI publishes tags.
+// Run from any directory. Preparation edits local files only; CI publishes v* tags.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -11,12 +10,12 @@ const main = read('main.blood');
 const log = read('CHANGELOG');
 const version = pkg.match(/^    version: "([^"]+)"$/m)?.[1];
 assert(version && main.includes(`priv const APP_VERSION: str = "${version}"`), 'Package and CLI versions must agree');
-const preview = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta|rc)\.[1-9]\d*$/;
+const semver = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:alpha|beta|rc)\.[1-9]\d*)?$/;
 const [intro, pending, latest, ...older] = log.split(/^## /m);
 assert(pending?.startsWith('Unreleased\n'), 'Missing ## Unreleased');
 
 if (command === 'prepare') {
-  assert(preview.test(arg), 'Expected a preview version, e.g. 0.4.0-alpha.1');
+  assert(semver.test(arg), 'Expected a semantic version, e.g. 0.4.0 or 0.4.1-rc.1');
   assert(arg !== version && !log.includes(`## ${arg} `), 'Already prepared');
   const changes = pending.slice('Unreleased'.length).trim();
   assert(changes.startsWith('* '), 'Add release notes to ## Unreleased first');
@@ -26,22 +25,22 @@ if (command === 'prepare') {
   write('CHANGELOG', sections.filter(Boolean).join('## ').trimEnd() + '\n');
   write('package.blood', pkg.replace(`version: "${version}"`, `version: "${arg}"`));
   write('main.blood', main.replace(`APP_VERSION: str = "${version}"`, `APP_VERSION: str = "${arg}"`));
-  console.log(`Prepared blood-v${arg}. Review the diff and run ./blood/test.sh before committing.`);
+  console.log(`Prepared v${arg}. Review the diff and run ./test.sh before committing.`);
 } else if (command === 'notes') {
-  assert(preview.test(version) && arg === `blood-v${version}`, 'Tag must match the Blood prerelease version');
+  assert(semver.test(version) && arg === `v${version}`, 'Tag must match package.blood version (vX.Y.Z)');
   assert(latest?.startsWith(`${version} - `), 'Missing release heading; run prepare first');
   const body = latest.slice(latest.indexOf('\n')).trim();
   assert(body.startsWith('* '), 'Missing release notes');
-  console.log('Apple Silicon macOS preview. The stable Rust installers are unchanged.\n');
   console.log(body);
-  console.log('\nVerify the archive with `shasum -a 256 -c *.tar.gz.sha256` in a clean download directory. Extract it and run `./codeagentlog-blood --version`.');
-} else if (command === 'golden') {
-  // Change only the expected producer version, never the Rust fixture on disk.
-  const cli = execFileSync(join(import.meta.dirname, 'codeagentlog'), ['--version'], { encoding:'utf8' });
-  assert.equal(cli.trim(), `codeagentlog ${version} (Blood)`);
-  const rust = read('../Cargo.toml').match(/^version = "([^"]+)"$/m)[1];
-  const golden = read('../tests/golden/export_claude.txt');
-  process.stdout.write(golden.replaceAll(`"version": "${rust}"`, `"version": "${version}"`));
+  console.log('\n### Install\n');
+  console.log('macOS (Apple Silicon) and Linux (x86_64):');
+  console.log('```sh');
+  console.log('curl -fsSL https://github.com/lakshyaag/codeagentlog/releases/latest/download/codeagentlog-installer.sh | sh');
+  console.log('```\n');
+  console.log('Windows (x86_64 PowerShell):');
+  console.log('```powershell');
+  console.log('powershell -ExecutionPolicy Bypass -c "irm https://github.com/lakshyaag/codeagentlog/releases/latest/download/codeagentlog-installer.ps1 | iex"');
+  console.log('```');
 } else {
-  throw Error('Usage: node blood/release.mjs prepare VERSION | notes TAG | golden');
+  throw Error('Usage: node release.mjs prepare VERSION | notes TAG');
 }

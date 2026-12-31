@@ -10,11 +10,11 @@ priv fn cli_bin() -> str needs { Host, std.sys.Env, std.sys.Fs } {
 }
 
 priv fn fixtures_dir() -> str needs { Host } {
-    canonical("../tests/fixtures")
+    canonical("tests/fixtures")
 }
 
 priv fn golden_dir() -> str needs { Host } {
-    canonical("../tests/golden")
+    canonical("tests/golden")
 }
 
 priv fn pin_tree(dir: str, at_ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -105,26 +105,12 @@ priv fn normalize_ages(text: str) -> str fails { regex.Refused } {
     move out
 }
 
-priv fn rust_cargo_version() -> str needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text("../Cargo.toml") ?? ""
-    for line in raw.lines() {
-        if line.starts_with("version = \"") && line.ends_with("\"") {
-            let trimmed = std.text.strip_prefix(line, "version = \"") ?? ""
-            return std.text.strip_suffix(trimmed, "\"") ?? ""
-        }
-    }
-    ""
-}
-
 priv fn assert_golden(name: str, actual: str) needs { Host, std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused } {
     let normalized = normalize_ages(actual.replace("\r\n", "\n"))?
     let path = join_path(golden_dir(), "$name.txt")
     let expected = std.sys.Fs.read_text(path)?.replace("\r\n", "\n")
     if name == "export_claude" {
-        let rust_ver = rust_cargo_version()
-        if !rust_ver.is_empty() {
-            expected = expected.replace("\"version\": \"$rust_ver\"", "\"version\": \"$APP_VERSION\"")
-        }
+        expected = expected.replace("\"version\": \"0.4.0\"", "\"version\": \"$APP_VERSION\"")
     }
     assert normalized == expected
 }
@@ -149,7 +135,7 @@ priv fn create_cursor_db(dir: str) -> str needs { Host } {
 test "cli: version matches package version" {
     provide { std.sys.Host, Host } {
         let out = run_cli(["--version"])?
-        assert out == "codeagentlog $APP_VERSION (Blood)\n"
+        assert out == "codeagentlog $APP_VERSION\n"
     }
 }
 

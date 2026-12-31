@@ -2,7 +2,7 @@
   "agent": {
     "extra": {
       "codeagentlog": {
-        "version": "0.3.0"
+        "version": "0.4.0"
       }
     },
     "model_name": "claude-opus-test",
@@ -27,7 +27,7 @@
         "text": "Dataset sync flow"
       },
       "updated": "2026-10-02T09:00:07Z",
-      "version": "0.3.0"
+      "version": "0.4.0"
     }
   },
   "final_metrics": {
@@ -104,7 +104,7 @@
       "agent": {
         "extra": {
           "codeagentlog": {
-            "version": "0.3.0"
+            "version": "0.4.0"
           }
         },
         "name": "claude-code",
@@ -130,7 +130,7 @@
             "text": "Inspect datasets"
           },
           "updated": "2026-10-02T09:00:04Z",
-          "version": "0.3.0"
+          "version": "0.4.0"
         }
       },
       "final_metrics": {

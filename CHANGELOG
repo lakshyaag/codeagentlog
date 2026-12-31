@@ -1,0 +1,16 @@
+# Changelog
+
+## Unreleased
+
+## 0.4.0 - 2026-12-31
+
+* Promoted the Blood rewrite to the primary `codeagentlog` implementation and removed the legacy Rust crate (archived at `v0.3.0`).
+* Added native Windows x86-64 support via `winsqlite3` and cross-platform C/path shims, alongside macOS arm64 and Linux x86-64 CI builds and installers. #2
+* Parsed `pi` `subagent-artifacts/*_transcript.jsonl` files and `_meta.json` sidecars as linked child sessions, and recognized additional Claude and Codex metadata records (zero unknown record types in `doctor`). #1
+* Ported all 29 end-to-end CLI contract tests into Blood (`cli_tests.blood`). #1
+* Added `grep --session` (`-s`), Cursor `grep --db`, `show --head`, `ls --last-prompts`, comma-separated turn selections, and inclusive hyphenated ranges. #1
+* Sped up repeated searches with cached file signatures (`blood_v1`), parallel parsing, and bounded reads of large logs. #1
+
+## 0.4.0-alpha.1 - 2026-12-29
+
+* Initial Apple Silicon macOS Blood preview of all nine `codeagentlog` commands, including ATIF export, for pi, Claude Code, Codex, and Cursor. #1

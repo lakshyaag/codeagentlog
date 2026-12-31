@@ -1,6 +1,6 @@
 namespace codeagentlog
 
-// Shared instructions from skills/codeagentlog/SKILL.md, then Blood-only tips.
+// Keep in sync with skills/codeagentlog/SKILL.md.
 priv const SKILL: str = r###"---
 name: codeagentlog
 description: Find and read past coding-agent conversations (pi, Claude Code, Codex, Cursor) with the codeagentlog CLI. Use when the user refers to a previous or other session, asks what was tried or decided before, or wants to pick up where a session left off.
@@ -19,7 +19,7 @@ When the user refers to a previous or other conversation or session (pi, Claude 
 Ids look like `pi:01a1…`, `claude:d3d1…`, `codex:019f…`, `cursor:6089…`; any unique prefix works. Truncated
 output ends with the exact command to continue. `codeagentlog <command> --help` lists every flag.
 
-### Search tips (Blood CLI)
+### Search tips
 - `codeagentlog ls --limit 20 --last-prompts 2` means 20 sessions, 2 prompts per session. `--recent` also counts prompts, not sessions.
 - For a solution from an unspecified project, start with `codeagentlog grep <keyword> --all`. Searches are literal unless you pass `--regex`.
 - `codeagentlog grep <keyword> --session <id>` searches one session. Add `--db` for Cursor tool results; use the same flag with `show` or `export` because database numbering differs.

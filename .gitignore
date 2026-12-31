@@ -1,4 +1,12 @@
-/target
+.blood/
+/codeagentlog
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
 .DS_Store
 /demo
 /.env

@@ -15,3 +15,9 @@ When the user refers to a previous or other conversation or session (pi, Claude 
 - Cursor transcripts lack tool results and thinking: add `--db` to `show` to read them from Cursor's database.
 Ids look like `pi:01a1…`, `claude:d3d1…`, `codex:019f…`, `cursor:6089…`; any unique prefix works. Truncated
 output ends with the exact command to continue. `codeagentlog <command> --help` lists every flag.
+
+### Search tips
+- `codeagentlog ls --limit 20 --last-prompts 2` means 20 sessions, 2 prompts per session. `--recent` also counts prompts, not sessions.
+- For a solution from an unspecified project, start with `codeagentlog grep <keyword> --all`. Searches are literal unless you pass `--regex`.
+- `codeagentlog grep <keyword> --session <id>` searches one session. Add `--db` for Cursor tool results; use the same flag with `show` or `export` because database numbering differs.
+- `codeagentlog show <id> --chat --head 5` shows the first five chat records. `--turns 3,8-12` selects specific record numbers.
