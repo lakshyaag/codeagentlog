@@ -3,7 +3,10 @@ Package {
     version: "0.4.0-alpha.1"
     ffi: Ffi {
         symbols: ["cal_*"]
-        common: Link { c_sources: ["host.c"], libs: ["sqlite3"] }
+        common: Link { c_sources: ["host.c"] }
+        macos: Link { libs: ["sqlite3"] }
+        linux: Link { libs: ["sqlite3"] }
+        windows: Link { libs: ["winsqlite3"] }
     }
     entry: "codeagentlog.main"
     deps: [Dep { name: "regex", source: .Blood }]

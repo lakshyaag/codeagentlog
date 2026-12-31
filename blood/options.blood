@@ -69,18 +69,24 @@ priv fn threshold(s: str) -> i64 needs { Host, Dates } fails { Problem } {
     fail Problem { msg: "invalid --since $s" }
 }
 priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fails { Problem } {
-    let home = env("HOME")
+    let raw_home = pick(env("HOME"), env("USERPROFILE"))
+    let home = if raw_home.is_empty() { "" } else { norm_path(raw_home) }
     let dir = canonical(".")
-    let cache = pick(env("XDG_CACHE_HOME"),"$home/.cache")
-    let db = if std.sys.Env.var("CODEAGENTLOG_CURSOR_DB").is_some() { env("CODEAGENTLOG_CURSOR_DB") } else {
-        if Host.macos()==0 { "$home/.config/Cursor/User/globalStorage/state.vscdb" }
-        else { "$home/Library/Application Support/Cursor/User/globalStorage/state.vscdb" }
+    let default_cache = if Host.windows() != 0 && !env("LOCALAPPDATA").is_empty() { env("LOCALAPPDATA") } else { "$home/.cache" }
+    let cache = norm_path(pick(env("XDG_CACHE_HOME"), default_cache))
+    let db = if std.sys.Env.var("CODEAGENTLOG_CURSOR_DB").is_some() { norm_path(env("CODEAGENTLOG_CURSOR_DB")) } else if Host.windows() != 0 {
+        let appdata = norm_path(pick(env("APPDATA"), "$home/AppData/Roaming"))
+        "$appdata/Cursor/User/globalStorage/state.vscdb"
+    } else if Host.macos() == 0 {
+        "$home/.config/Cursor/User/globalStorage/state.vscdb"
+    } else {
+        "$home/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
     }
     let o = Options { home: home.clone(), dir: dir.clone(), cache: "$cache/codeagentlog/meta.sqlite", db: db.clone() }
-    let _ = o.roots.insert("pi",pick(env("PI_CODING_AGENT_DIR"),"$home/.pi/agent"))
-    let _ = o.roots.insert("claude",pick(env("CLAUDE_CONFIG_DIR"),"$home/.claude"))
-    let _ = o.roots.insert("codex",pick(env("CODEX_HOME"),"$home/.codex"))
-    let _ = o.roots.insert("cursor","$home/.cursor")
+    let _ = o.roots.insert("pi",norm_path(pick(env("PI_CODING_AGENT_DIR"),"$home/.pi/agent")))
+    let _ = o.roots.insert("claude",norm_path(pick(env("CLAUDE_CONFIG_DIR"),"$home/.claude")))
+    let _ = o.roots.insert("codex",norm_path(pick(env("CODEX_HOME"),"$home/.codex")))
+    let _ = o.roots.insert("cursor",norm_path("$home/.cursor"))
     let i: u64 = 0
     let literal = false
     while i < argv.len() {
@@ -109,7 +115,7 @@ priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fa
         if key == "root" {
             let r = std.text.splitn(v,"=",2)
             if !one_of(r[0],AGENTS) || at(r,1).is_empty() { fail Problem { msg: "--root expects AGENT=PATH" } }
-            let _ = o.roots.insert(r[0].clone(),r[1].clone())
+            let _ = o.roots.insert(r[0].clone(),norm_path(r[1]))
         } else {
             if one_of(key,"agent,role") && has(o,key) { v = "${opt(o,key)},$v" }
             let _ = o.opts.insert(key.clone(),v.clone())
@@ -154,8 +160,8 @@ priv fn options(argv: Vec<str>) -> Options needs { Host, Dates, std.sys.Env } fa
     }
     o.since = threshold(opt(o,"since"))?
     let path = if o.cmd == "grep" { at(o.args,1) } else if one_of(o.cmd,"ls,tree") { arg(o) } else { "" }
-    let base = pick(path,if o.cmd == "tree" { home.clone() } else { dir.clone() })
-    o.base = canonical(if base.starts_with("/") { base.clone() } else { "$dir/$base" })
+    let base = slash(pick(path,if o.cmd == "tree" { home.clone() } else { dir.clone() }))
+    o.base = canonical(if is_abs_path(base) { base.clone() } else { "$dir/$base" })
     let ids = ["PI_SESSION_ID","CLAUDE_CODE_SESSION_ID","CODEX_THREAD_ID","CURSOR_CONVERSATION_ID"]
     let markers = ["PI_CODING_AGENT","CLAUDECODE","CODEX_SANDBOX","CURSOR_AGENT"]
     let agents = AGENTS.split(",")

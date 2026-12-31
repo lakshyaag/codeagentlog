@@ -138,3 +138,30 @@ test "pi subagent-artifacts transcripts parse messages, events and meta sidecar"
         assert s.turns[5].role == "event" && s.turns[5].kind == "stderr"
     }
 }
+
+test "portable date parser handles ISO dates and Cursor timestamps" {
+    provide { Dates } {
+        assert Dates.parse("2026-10-01") != 0
+        assert Dates.parse("2026-13-01") == 0
+        assert Dates.parse("Thursday, Oct 01, 2026, 10:00 AM (UTC)") == 1790848800000
+        assert Dates.parse("Thursday, Oct 01, 2026, 12:00 AM (UTC)") == 1790812800000
+        assert Dates.parse("Thursday, Oct 01, 2026, 12:30 PM (UTC-5)") == 1790875800000
+        assert Dates.parse("Thursday, Oct 01, 2026, 03:45 PM (UTC+05:30)") == 1790849700000
+        assert Dates.parse("not a date") == 0
+    }
+}
+
+test "path helpers handle Windows drive paths and trailing slashes" {
+    assert norm_path(r"C:\Users\alice\proj\..\repo\") == "C:/Users/alice/repo"
+    assert norm_path(r"C:\") == "C:/"
+    assert is_abs_path(r"C:\Users\alice") && is_abs_path("C:/Users/alice") && is_abs_path("/work")
+    assert !is_abs_path("relative/path")
+    assert parent_dir(r"C:\Users\alice") == "C:/Users"
+    assert parent_dir("C:/Users") == "C:/"
+    assert parent_dir("C:/") == ""
+    assert leaf(r"C:\Users\alice\log.jsonl") == "log.jsonl"
+    assert under("C:/Users/alice/repo", "C:/Users/alice")
+    assert under("C:/Users/alice", "C:/")
+    assert !under("C:/Users/alice-2", "C:/Users/alice")
+}
+

@@ -8,7 +8,7 @@ priv fn discover(dir: str, agent: str, depth: u64, mut paths: Vec<str>) needs { 
     if depth > 12 { return }
     let entries = std.sys.Fs.list(dir) ?? []
     for e in entries {
-        let path = std.path.join(dir,e.name)
+        let path = join_path(dir,e.name)
         if e.kind == .Dir {
             if agent == "cursor" && ((depth == 1 && e.name != "agent-transcripts") || (depth == 3 && e.name != "subagents") || depth >= 4) { continue }
             if agent == "claude" && depth > 3 { continue }
@@ -209,7 +209,9 @@ priv fn catalog(o: Options) -> Catalog needs { Host, Dates, std.sys.Fs, std.task
     }
     move c
 }
-priv fn under(path: str, base: str) -> bool { path == base || (base == "/" && path.starts_with("/")) || path.starts_with("$base/") }
+priv fn under(path: str, base: str) -> bool {
+    path == base || (base == "/" && path.starts_with("/")) || (base.ends_with("/") && path.starts_with(base)) || path.starts_with("$base/")
+}
 priv fn in_scope(o: Options, m: Meta) -> bool {
     if has(o,"all") { return true }
     for d in m.cwds {
