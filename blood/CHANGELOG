@@ -1,0 +1,14 @@
+# Blood preview changelog
+
+## Unreleased
+
+* Parsed `pi` `subagent-artifacts/*_transcript.jsonl` files and `_meta.json` sidecars as linked child sessions, and recognized additional Claude and Codex metadata records (zero unknown record types in `doctor`). #1
+* Ported all 29 end-to-end CLI contract tests into Blood (`blood/cli_tests.blood`) so the Blood test suite runs standalone without Cargo. #1
+
+## 0.4.0-alpha.1 - 2026-12-29
+
+* Added a standalone Apple Silicon macOS preview of all nine `codeagentlog` commands, including ATIF export, for pi, Claude Code, Codex and Cursor. The stable Rust installers are unchanged. #1
+* Added `grep --session` (`-s`), Cursor `grep --db`, `show --head`, comma-separated turn selections and inclusive hyphenated ranges. #1
+* Added `ls --last-prompts` as an alias for `--recent` and clarified how to search across folders or use regular expressions. #1
+* Sped up repeated searches with cached file signatures, parallel parsing and bounded reads of large logs. #1
+* Restored access to newer Cursor conversations with empty legacy headers and recognized additional Claude metadata records. #1

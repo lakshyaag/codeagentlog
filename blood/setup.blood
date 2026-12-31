@@ -1,0 +1,120 @@
+namespace codeagentlog
+
+@derive(std.Json)
+priv struct Target { path: str, agents: Vec<str>, state: str }
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.stat(path)) else { return false }
+    info.kind == .Dir
+}
+priv fn targets(o: Options) -> Vec<Target> needs { std.sys.Fs } {
+    let out: Vec<Target> = []
+    for shared in [false,true] {
+        let dir = if shared { "${o.home}/.agents" } else { root(o,"claude") }
+        if !shared && !present(dir) { continue }
+        let agents: Vec<str> = []
+        let candidates = if shared { "codex,pi,cursor" } else { "claude,cursor" }
+        for agent in candidates.split(",") { if present(root(o,agent)) { agents.push(agent.clone()) } }
+        if agents.is_empty() { continue }
+        let path = "$dir/skills/codeagentlog/SKILL.md"
+        let state = if !(std.sys.Fs.exists(path) ?? false) { "missing" }
+            else if (std.sys.Fs.read_text(path) ?? "") == SKILL { "current" } else { "outdated" }
+        out.push(Target { path: path.clone(), agents: move agents, state: state.clone() })
+    }
+    move out
+}
+priv fn setup(o: Options) -> str needs { Host, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if o.home.is_empty() { fail Problem { msg: "HOME must be set" } }
+    let skills = targets(o)
+    if skills.is_empty() { fail Problem { msg: "no supported agent found; see codeagentlog doctor" } }
+    let remove = has(o,"remove")
+    let plan = ""
+    let paths: Vec<str> = []
+    for skill in skills {
+        if (remove && skill.state=="missing") || (!remove && skill.state=="current") { continue }
+        let action = if remove { "remove" } else if skill.state=="missing" { "create" } else { "update" }
+        let names: Vec<str> = []
+        for agent in skill.agents {
+            names.push(match agent { "claude" => "Claude Code", "codex" => "Codex", "pi" => "pi", _ => "Cursor" })
+        }
+        plan.push("  $action   ${tilde(o,skill.path)}  (${std.text.join(names,", ")})\n")
+        paths.push(skill.path.clone())
+    }
+    let approved = has(o,"yes")
+    if !paths.is_empty() && !approved && !o.machine && Host.tty(0)!=0 && Host.tty(1)!=0 {
+        std.sys.Stdio.write_out(plan)?
+        approved = Host.confirm()!=0
+        plan = ""
+    }
+    if approved {
+        for path in paths {
+            if remove { std.sys.Fs.remove(path)? } else {
+                std.sys.Fs.make_dir_all(parent_dir(path))?
+                std.sys.Fs.write_atomic(path,SKILL)?
+            }
+        }
+    }
+    if o.machine {
+        return obj([pair("targets",json(skills)),named("action",if remove { "remove" } else { "install" }),
+            pair("written",json(approved && !paths.is_empty())),pair("needs_approval",json(!approved && !paths.is_empty()))])
+    }
+    if paths.is_empty() { return if remove { "Not installed.\n" } else { "Skill installed and up to date.\n" } }
+    if !approved {
+        let flag = if remove { " --remove" } else { "" }
+        return "${plan}Nothing was written. Apply: codeagentlog setup$flag --yes\n"
+    }
+    "${plan}Done. Start a new agent session to use the changes.\n"
+}
+priv fn doctor(o: Options, c: Catalog) -> str needs { Host, std.sys.Fs } {
+    let reports: Vec<str> = []
+    let out = ""
+    for agent in o.agents {
+        let base = root(o,agent)
+        let dirs = match agent { "pi" => "sessions", "codex" => "sessions,archived_sessions", _ => "projects" }
+        let paths: Vec<str> = []
+        let locations: Vec<str> = []
+        for d in dirs.split(",") {
+            let path = "$base/$d"
+            let exists = present(path)
+            let name = tilde(o,path)
+            paths.push(arr([json(name),json(exists)]))
+            locations.push(if exists { name.clone() } else { "$name (missing)" })
+        }
+        let unknowns: Map<str,u64> = Map.new()
+        let count: u64 = 0
+        let children: u64 = 0
+        let bad: u64 = 0
+        let oldest: i64 = 0
+        let newest: i64 = 0
+        for i in 0..c.entries.len() {
+            let m = c.entries[i]
+            if m.agent!=agent { continue }
+            if i==owner(c,i) { count+=1 } else { children+=1 }
+            bad+=m.bad
+            for k in m.unknown.keys_view() { increment(mut unknowns,k,m.unknown.lookup(k) ?? 0) }
+            if oldest==0 || m.start<oldest { oldest=m.start }
+            if m.end>newest { newest=m.end }
+        }
+        let failed: Vec<str> = []
+        for path in c.failures { if under(path,base) { failed.push(arr([json(tilde(o,path)),json("read error")])) } }
+        let n = count+children+failed.len()
+        reports.push(obj([pair("agent",json(agent)),pair("dirs",arr(paths)),pair("files",json(n)),pair("sessions",json(count)),pair("children",json(children)),
+            pair("bad_lines",json(bad)),pair("failures",arr(failed)),pair("unknown_types",json(unknowns)),pair("oldest",timestamp_json(oldest)),pair("newest",timestamp_json(newest))]))
+        out.push("$agent  ${std.text.join(locations,", ")}\n  files $n  sessions $count  children $children  bad lines $bad  failures ${failed.len()}\n")
+        if oldest!=0 { out.push("  oldest ${local(oldest)}  newest ${local(newest)}\n") }
+        if unknowns.len()>0 { out.push("  unknown record types: ${labels(unknowns)}\n") }
+        for row in failed { out.push("  failed: $row\n") }
+    }
+    let skills = targets(o)
+    let size = "null"
+    let label = "absent"
+    if (try std.sys.Fs.stat(o.cache)) is .Ok(info) { size = json(info.len); label = size_label(info.len) }
+    if o.machine {
+        let cache = obj([pair("path",json(o.cache)),pair("bytes",size),pair("enabled",json(!has(o,"no-cache")))])
+        return obj([pair("agents",arr(reports)),pair("cache",cache),pair("current",nullable(c.current)),pair("skill",json(skills))])
+    }
+    if has(o,"no-cache") { label.push(", disabled") }
+    out.push("cache  ${tilde(o,o.cache)} ($label)\n")
+    if !c.current.is_empty() { out.push("current  ${c.current}\n") }
+    for skill in skills { out.push("skill  ${tilde(o,skill.path)} (${skill.state})\n") }
+    move out
+}

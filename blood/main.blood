@@ -1,0 +1,44 @@
+namespace codeagentlog
+
+priv const APP_VERSION: str = "0.4.0-alpha.1"
+
+priv fn execute(o: Options) -> str needs { Host, Dates, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if o.cmd == "help" { return HELP.clone() }
+    if o.cmd == "version" { return "codeagentlog $APP_VERSION (Blood)\n" }
+    if o.cmd == "guide" {
+        let body = at(std.text.splitn(SKILL,"\n---\n",2),1).trim_start()
+        if o.machine { return obj([pair("guide",json(body))]) }
+        return body.clone()
+    }
+    if o.cmd == "setup" { return setup(o)? }
+    let c = catalog(o)
+    if o.cmd == "doctor" { return doctor(o,c) }
+    if o.cmd == "grep" { return grep(o,c)? }
+    if o.cmd == "ls" { return listing_all(o,c) }
+    if o.cmd == "tree" { return tree(o,c) }
+    let m = resolve(o,c)?
+    if o.cmd == "path" { return if o.machine { obj([pair("path",json(m.path)),pair("id",json(uid(m)))]) } else { "${m.path}\n" } }
+    let s = load(o,m)?
+    if o.cmd == "export" { return export_session(o,c,s)? }
+    show_session(o,c,s)?
+}
+priv fn run() needs { Host, Dates, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let o = options(std.os.args())?
+    let out = execute(o)?
+    if o.machine && !one_of(o.cmd,"version,help,export") { out = pretty(out); out.push("\n") }
+    if o.color && one_of(o.cmd,"show,ls,grep,tree,doctor") { out = "\x1b[36m$out\x1b[0m" }
+    if !o.machine && !has(o,"no-pager") && Host.tty(1) != 0 && one_of(o.cmd,"show,ls,grep") {
+        let pager = pick(env("CODEAGENTLOG_PAGER"),pick(env("PAGER"),"less -FRX"))
+        if Host.page(pager,out) != 0 { return }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, Host, Dates, std.tasks.PoolTasks } {
+        run() catch {
+            Problem { msg } => { std.sys.Stdio.eprintln("codeagentlog error: $msg"); return 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error: $path"); return 1 },
+        }
+    }
+    0
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "codeagentlog"
+    version: "0.4.0-alpha.1"
+    ffi: Ffi {
+        symbols: ["cal_*"]
+        common: Link { c_sources: ["host.c"], libs: ["sqlite3"] }
+    }
+    entry: "codeagentlog.main"
+    deps: [Dep { name: "regex", source: .Blood }]
+    toolchain: "0.0.26"
+}

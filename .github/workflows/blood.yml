@@ -1,0 +1,79 @@
+name: Blood preview
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['blood-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned Blood toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz
+          echo 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Verify preview tag and generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: node blood/release.mjs notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      - name: Build and check parity with Rust
+        run: |
+          (cd blood && blood --version && blood pkg fetch)
+          ./blood/test.sh
+          git diff --exit-code -- blood/package.lock
+      - name: Package and smoke-test Apple Silicon archive
+        run: |
+          mkdir -p out "$RUNNER_TEMP/package"
+          cp blood/codeagentlog "$RUNNER_TEMP/package/codeagentlog-blood"
+          cp LICENSE blood/CHANGELOG "$RUNNER_TEMP/package/"
+          cd out
+          archive=codeagentlog-blood-aarch64-apple-darwin.tar.gz
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$RUNNER_TEMP/package" codeagentlog-blood LICENSE CHANGELOG
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
+          mkdir "$RUNNER_TEMP/smoke"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/codeagentlog-blood" --version
+          if [[ $GITHUB_REF == refs/tags/* ]]; then cp "$RUNNER_TEMP/notes.md" .; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-macos-arm64
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/blood-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-macos-arm64
+      - name: Publish GitHub prerelease without changing Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c *.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false --title "codeagentlog $GITHUB_REF_NAME" \
+            --notes-file notes.md *.tar.gz *.tar.gz.sha256

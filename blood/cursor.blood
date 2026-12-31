@@ -1,0 +1,210 @@
+namespace codeagentlog
+
+priv fn slugify(path: str) -> str {
+    let out = ""
+    for c in std.text.trim_matches(path,"/").chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            std.text.push_char(mut out,c)
+        } else { out.push("-") }
+    }
+    move out
+}
+priv fn evidence(mut p: Parser, v: std.json.Value) {
+    if v.as_str() is .Some(path) {
+        if !path.starts_with("/") { return }
+        let dir = path.clone()
+        while dir.len() > 1 {
+            if slugify(dir) == p.slug { p.dirs = [dir.clone()]; p.slug = ""; break }
+            dir = parent_dir(dir)
+        }
+    } else {
+        for k in keys(v) {
+            if k == "working_directory" { p.dirs.push(val(v,k)) }
+            evidence(mut p,field(v,k))
+            if p.slug.is_empty() { return }
+        }
+        for item in list(v) { evidence(mut p,item) }
+    }
+}
+priv fn probe(dir: str, slug: str, depth: u64) -> str needs { std.sys.Fs } {
+    if depth > 48 { return "" }
+    let options: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let part = slugify(e.name)
+        if part == slug { return std.path.join(dir,e.name) }
+        if slug.starts_with("$part-") { options.push(e.name.clone()) }
+    }
+    options.sort_by { a,b => b.len().cmp(a.len()) }
+    for name in options {
+        let tail = std.text.strip_prefix(slug,"${slugify(name)}-") ?? ""
+        let found = probe(std.path.join(dir,name),tail,depth+1)
+        if !found.is_empty() { return found.clone() }
+    }
+    ""
+}
+priv fn unwrap_prompt(mut m: Meta, mut b: Block) -> i64 needs { Dates } {
+    let s = b.text.clone()
+    let ts: i64 = 0
+    if (try std.text.split_once(s,"<timestamp>")) is .Ok(a) {
+        if (try std.text.split_once(a.after,"</timestamp>")) is .Ok(z) {
+            ts = Dates.parse(z.before.trim())
+            if ts != 0 { s = "${a.before}${z.after}" }
+        }
+    }
+    if (try std.text.split_once(s,"<user_query>")) is .Ok(a) {
+        if (try std.text.rsplit_once(a.after,"</user_query>")) is .Ok(z) {
+            s = "${a.before}${z.before.trim()}${z.after}"
+        }
+    }
+    // Removing an inline wrapper can join words. Outer wrappers are safe.
+    let text = s.trim()
+    if m.raw_safe && !b.text.contains(text) { m.raw_safe = false }
+    b.text = move text
+    ts
+}
+priv fn cursor_record(mut m: Meta, mut t: Turn, mut p: Parser, v: std.json.Value) needs { Dates } {
+    let role = val(v,"role")
+    if role == "user" || role == "assistant" {
+        t.kind = role.clone()
+        t.role = role.clone()
+        blocks(mut t,mut p,field(field(v,"message"),"content"))
+        if role == "user" {
+            for b in mut t.blocks {
+                if b.tag == "text" {
+                    let stamp_ms = unwrap_prompt(mut m,mut b)
+                    if t.ts == 0 { t.ts = stamp_ms }
+                }
+            }
+        }
+    } else if t.kind == "turn_ended" {
+        let state = val(v,"status")
+        let error = val(v,"error")
+        event(mut t,if error.is_empty() { state.clone() } else { "$state: $error" },v)
+    } else {
+        unknown(mut m,t.kind)
+        event(mut t,"",v)
+    }
+}
+priv fn result_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    let parts: Vec<str> = []
+    let has_string = false
+    for key in keys(v) {
+        let x = field(v,key)
+        if x.is_str() {
+            has_string = true
+            if v.len() == 1 { return val(v,key) }
+        }
+        parts.push("$key: ${x.as_str() ?? json(x)}")
+    }
+    if has_string { std.text.join(parts,"\n") } else { json(v) }
+}
+priv fn bubble(mut s: Session, mut p: Parser, v: std.json.Value) {
+    let ts = stamp(field(v,"createdAt"))
+    let ty = field(v,"type").as_u64() ?? 0
+    let body = val(v,"text")
+    let t = Turn { idx: s.turns.len()+1, ts, kind: "assistant", role: "assistant" }
+    if ty == 1 {
+        t.role = "user"
+        t.kind = "user"
+        add_text(mut t,body)
+    } else if ty == 2 {
+        let thought = field(v,"thinking")
+        if field(thought,"text").is_str() { thinking(mut t,val(thought,"text")) }
+        if !body.is_empty() { add_text(mut t,body) }
+        let tool = field(v,"toolFormerData")
+        let name = val(tool,"name")
+        let id = val(tool,"toolCallId")
+        if tool.is_object() {
+            let args = field(tool,"params")
+            if args.is_null() || args.as_str() == .Some("") { args = field(tool,"rawArgs") }
+            call(mut t,mut p,id,name,embedded(args))
+        }
+        let error = field(v,"errorDetails")
+        if error.is_object() { event(mut t,pick(val(field(field(error,"error"),"details"),"title"),"error"),error) }
+        if t.blocks.is_empty() { t.aux = true; event(mut t,"empty message",.Null) }
+        let result = field(tool,"result")
+        if !result.is_null() {
+            s.turns.push(move t)
+            let output = Turn { idx: s.turns.len()+1, ts, kind: "tool_result" }
+            let state = match val(tool,"status") { "completed" => "ok", "error" | "failed" => "error", _ => "" }
+            result_block(mut output,Tool { id:id.clone(), name:name.clone() },result_text(embedded(result)),state)
+            s.turns.push(move output)
+            return
+        }
+    } else {
+        t.kind = "bubble/$ty"
+        t.role = "event"
+        event(mut t,"",v)
+    }
+    s.turns.push(move t)
+}
+// Cursor v18 can leave both legacy conversation arrays empty. A direct header
+// list still gives authoritative order; otherwise use only this composer's key
+// range. Bubble keys contain slashes and are not chronological.
+priv struct DatedBubble { time: i64, ordinal: u64, data: std.json.Value }
+priv fn scan_bubbles(mut s: Session, mut p: Parser, id: str) needs { Host } fails { Problem } {
+    let rows: Vec<DatedBubble> = []
+    let sql = "SELECT value FROM cursorDiskKV WHERE key>=?1 AND key<?2 AND length(value)>0 ORDER BY key"
+    let n = Host.sql(sql,"bubbleId:$id:","bubbleId:$id;")
+    while n>0 {
+        let data = std.json.Value.parse(row_text(n)) ?? .Null
+        if data.is_object() {
+            let time = stamp(field(data,"createdAt"))
+            let ordinal = rows.len()
+            rows.push(DatedBubble { time, ordinal, data: move data })
+        } else { s.meta.bad += 1 }
+        n = Host.next_row()
+    }
+    if n<0 { fail Problem { msg:"could not read Cursor bubbles for $id" } }
+    rows.sort_by { a,b => if a.time==b.time { a.ordinal.cmp(b.ordinal) } else { a.time.cmp(b.time) } }
+    for row in rows { bubble(mut s,mut p,row.data) }
+}
+priv fn direct_headers(v: std.json.Value) -> bool {
+    if !v.is_array() || v.len()==0 { return false }
+    for h in list(v) { if val(h,"bubbleId").is_empty() { return false } }
+    true
+}
+priv fn cursor_value(key: str) -> std.json.Value needs { Host } {
+    std.json.Value.parse(sql_text("SELECT value FROM cursorDiskKV WHERE key=?1",key)) ?? .Null
+}
+priv fn open_cursor(path: str) needs { Host, std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Problem { msg: "Cursor's database not found at $path (set CODEAGENTLOG_CURSOR_DB)" } }
+    let encoded = canonical(path).replace("%","%25").replace("?","%3f").replace("#","%23")
+    if Host.open("file:$encoded?immutable=1",1) == 0 { fail Problem { msg: "cannot open Cursor's database" } }
+}
+priv fn database(m: Meta, path: str) -> Session needs { Host, std.sys.Fs } fails { Problem } {
+    if m.agent != "cursor" { fail Problem { msg: "--db only applies to cursor sessions" } }
+    open_cursor(path)?
+    defer Host.close()
+    cursor_session(m)?
+}
+priv fn cursor_session(m: Meta) -> Session needs { Host, std.sys.Fs } fails { Problem } {
+    let id = leaf(m.id)
+    let doc = cursor_value("composerData:$id")
+    if doc.is_null() { fail Problem { msg: "${uid(m)} is not in Cursor's database" } }
+    let s = Session { meta: m.clone() }
+    title(mut s.meta,val(doc,"name"),"cursor-db")
+    let model = val(field(doc,"modelConfig"),"modelName")
+    if model != "default" && !model.is_empty() { s.meta.model = model.clone() }
+    let headers = field(doc,"fullConversationHeadersOnly")
+    if !headers.is_array() || headers.len()==0 { headers = field(doc,"conversation") }
+    if !headers.is_array() || headers.len()==0 {
+        let log = field(doc,"headerLog")
+        if direct_headers(log) { headers = log.clone() }
+    }
+    let p = Parser {}
+    if headers.is_array() && headers.len()>0 {
+        for h in list(headers) {
+            let b = cursor_value("bubbleId:$id:${val(h,"bubbleId")}")
+            if b.is_null() { bubble(mut s,mut p,h) } else { bubble(mut s,mut p,b) }
+        }
+    } else {
+        scan_bubbles(mut s,mut p,id)?
+    }
+    if s.turns.is_empty() { fail Problem { msg: "no messages in ${uid(m)}" } }
+    finalize(mut s,file_time(m.path))
+    move s
+}

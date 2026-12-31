@@ -1,0 +1,113 @@
+namespace codeagentlog
+
+priv struct Branches {
+    parents: Map<str,str> = Map.new(), positions: Map<str,u64> = Map.new()
+    leaves: Vec<str> = [], selected: str = "", active: Set<str> = Set.new()
+}
+priv fn ancestors(b: Branches, node: str) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let id = node.clone()
+    while !id.is_empty() {
+        if !seen.insert(id.clone()) { break }
+        id = b.parents.lookup(id) ?? ""
+    }
+    move seen
+}
+priv fn branches(s: Session, prefix: str, all: bool) -> Branches fails { Problem } {
+    let b = Branches {}
+    let referenced: Set<str> = Set.new()
+    let matches: Vec<str> = []
+    let last = ""
+    for t in s.turns {
+        if t.node.is_empty() { continue }
+        let _ = b.parents.insert(t.node.clone(),t.parent.clone())
+        let _ = b.positions.insert(t.node.clone(),t.idx)
+        let _ = referenced.insert(t.parent.clone())
+        if !prefix.is_empty() && t.node.starts_with(prefix) { matches.push(t.node.clone()) }
+        last = t.node.clone()
+    }
+    if all { return move b }
+    for t in s.turns {
+        if !t.node.is_empty() && t.node != last && !referenced.contains(t.node) { b.leaves.push(t.node.clone()) }
+    }
+    if prefix.is_empty() { b.selected = last.clone() }
+    else if b.parents.contains(prefix) { b.selected = prefix.clone() }
+    else if matches.len()==1 { b.selected = matches[0].clone() }
+    else { fail Problem { msg: "no unique entry matches --branch $prefix" } }
+    let path = ancestors(b,b.selected)
+    b.active = move path
+    move b
+}
+priv fn visible(b: Branches, t: Turn) -> bool { b.selected.is_empty() || t.node.is_empty() || b.active.contains(t.node) }
+priv fn reveal_branch(b: Branches, t: Turn) -> str {
+    for j in 0..b.leaves.len() {
+        let id = b.leaves[b.leaves.len()-1-j]
+        if ancestors(b,id).contains(t.node) { return id.clone() }
+    }
+    t.node.clone()
+}
+@derive(Copy)
+priv struct Window { lo: u64 = 0, hi: u64 = std.u64.MAX }
+priv fn number(s: str) -> u64 fails { Problem } {
+    let n = std.num.parse_u64(s) ?? std.u64.MAX
+    if n > 1000000000000 { fail Problem { msg: "record number too large" } }
+    n
+}
+priv fn window(s: str) -> Window fails { Problem } {
+    if s.is_empty() { return Window {} }
+    if (try std.text.split_once(s,"..")) is .Ok(p) {
+        let w = Window {}
+        if !p.before.is_empty() { w.lo = number(p.before)? }
+        if !p.after.is_empty() { w.hi = number(p.after)? }
+        if w.lo > w.hi { fail Problem { msg: "invalid range: $s" } }
+        return w
+    }
+    if (try std.text.split_once(s,"~")) is .Ok(p) {
+        let n = number(p.before)?
+        let k = number(p.after)?
+        return Window { lo: sub(n,k), hi: n+k }
+    }
+    let n = number(s)?
+    Window { lo: n, hi: n }
+}
+priv fn ranges(spec: str) -> Vec<Window> fails { Problem } {
+    let result: Vec<Window> = []
+    if spec.is_empty() { result.push(Window {}); return move result }
+    for item in spec.split(",") {
+        let part = item.trim()
+        if part.is_empty() || part.starts_with("-") || part.ends_with("-") { fail Problem { msg:"invalid --turns $spec" } }
+        result.push(window(part.replace("-",".."))?)
+    }
+    move result
+}
+priv fn includes(windows: Vec<Window>, idx: u64) -> bool {
+    for w in windows { if w.lo<=idx && idx<=w.hi { return true } }
+    false
+}
+priv fn remaining(windows: Vec<Window>, next: u64, last: u64) -> str {
+    let parts: Vec<str> = []
+    for w in windows {
+        let lo = std.num.max(next,w.lo)
+        let hi = std.num.min(last,w.hi)
+        if lo>hi { continue }
+        let end = if hi==std.u64.MAX { "" } else { "$hi" }
+        parts.push("$lo..$end")
+    }
+    std.text.join(parts,",")
+}
+priv fn role_allowed(o: Options, t: Turn) -> bool {
+    (!t.aux || has(o,"events")) && (!has(o,"role") || one_of(t.role,opt(o,"role")))
+}
+priv fn keep(o: Options, t: Turn) -> bool {
+    if !role_allowed(o,t) { return false }
+    let text = false
+    let call_block = false
+    let reasoning = false
+    for b in t.blocks {
+        if b.tag=="text" { text = true }
+        if b.tag=="tool_call" { call_block = true }
+        if b.tag=="thinking" { reasoning = true }
+    }
+    if has(o,"chat") { return text && one_of(t.role,"assistant,user") }
+    opt(o,"tools")!="none" || (t.role!="tool" && (!call_block || text || reasoning))
+}

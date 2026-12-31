@@ -1,0 +1,239 @@
+namespace codeagentlog
+
+priv fn title_json(m: Meta) -> str {
+    if m.title.is_empty() { return "null" }
+    obj([pair("text",json(m.title)),pair("source",json(m.source))])
+}
+priv fn timestamp_json(ms: i64) -> str needs { Host } { if ms == 0 { "null" } else { json(iso(ms)) } }
+priv fn session_json(c: Catalog, m: Meta, raw: bool) -> str needs { Host } {
+    let parts: Vec<str> = [pair("agent",json(m.agent)),pair("path",json(m.path)),pair("cwds",json(m.cwds)),pair("title",title_json(m)),
+        pair("git_branch",nullable(m.git)),pair("model",nullable(m.model)),pair("started",json(iso(m.start))),pair("updated",json(iso(m.end))),
+        pair("prompt_count",json(m.prompts)),pair("record_count",json(m.count)),pair("first_prompts",json(m.first)),pair("last_prompts",json(m.last)),
+        pair("child_kind",nullable(m.child))]
+    if raw {
+        parts.push(pair("id",json(m.id)))
+        parts.push(pair("parent_id",nullable(m.parent)))
+        parts.push(pair("spawn_ref",nullable(m.spawn)))
+        parts.push(pair("forked_from",nullable(m.fork)))
+        parts.push(pair("continued_in",nullable(m.continued)))
+        parts.push(pair("diagnostics",obj([pair("bad_lines",json(m.bad)),pair("unknown",json(m.unknown))])))
+    } else {
+        parts.push(pair("id",json(uid(m))))
+        parts.push(pair("cwd",nullable(primary(m))))
+        parts.push(pair("parent",nullable(parent_uid(m))))
+        parts.push(pair("forked_from",nullable(fork_id(c,m))))
+        parts.push(pair("continued_in",if m.continued.is_empty() { "null" } else { json("${m.agent}:${m.continued}") }))
+        parts.push(pair("current",json(uid(m)==c.current)))
+    }
+    obj(parts)
+}
+priv fn summary_line(m: Meta) -> str needs { Host } {
+    let a = age(m.end)
+    let label = if a == "now" { "now" } else { "$a ago" }
+    "${uid(m)}  ${span(m)} ($label)  ${m.prompts} prompts  ${m.count} records"
+}
+priv fn increment(mut counts: Map<str,u64>, key: str, n: u64) {
+    let total = (counts.lookup(key) ?? 0)+n
+    let _ = counts.insert(key.clone(),total)
+}
+priv fn labels(counts: Map<str,u64>) -> str {
+    let parts: Vec<str> = []
+    for key in counts.keys_view() { parts.push("$key×${counts.lookup(key) ?? 0}") }
+    parts.sort()
+    std.text.join(parts,", ")
+}
+priv fn listing(o: Options, c: Catalog, m: Meta, indent: str) -> str needs { Host } {
+    let out = "$indent${summary_line(m)}"
+    if !m.git.is_empty() { out.push("  ${m.git}") }
+    let children = kids(c,m)
+    if !children.is_empty() {
+        let counts: Map<str,u64> = Map.new()
+        for i in children { increment(mut counts,pick(c.entries[i].child,"child"),1) }
+        out.push("  +${children.len()} children (${labels(counts)})")
+    }
+    if uid(m)==c.current { out.push("  (current)") }
+    out.push("\n")
+    if !m.title.is_empty() { out.push("$indent  \"${m.title}\"  (${m.source})\n") }
+    if !m.fork.is_empty() { out.push("$indent  forked from ${fork_id(c,m)}\n") }
+    if !m.continued.is_empty() { out.push("$indent  continued in ${m.agent}:${m.continued}\n") }
+    for i in 0..std.num.min(m.first.len(),num(o,"prompts",0)) { out.push("$indent  first: ${m.first[i]}\n") }
+    for i in sub(m.last.len(),num(o,"recent",0))..m.last.len() { out.push("$indent  last: ${m.last[i]}\n") }
+    if has(o,"children") {
+        for i in children {
+            let k = c.entries[i]
+            out.push("$indent  ↳ ${summary_line(k)}  ${pick(k.child,"child")}")
+            if !k.title.is_empty() { out.push("  \"${k.title}\"") }
+            out.push("\n")
+        }
+    }
+    move out
+}
+priv fn more(o: Options) -> str {
+    let args: Vec<str> = []
+    for a in o.args { args.push(quote(a)) }
+    let limit = num(o,"limit",20)
+    let n = std.num.max(limit*2,limit+20)
+    let flags = follow(o,"here,under,near,all,agent,since,role,ignore-case,regex,events,context,session,db,group,children,prompts,recent,json")
+    let cmd = "codeagentlog ${o.cmd}"
+    if !args.is_empty() { cmd.push(" ${std.text.join(args," ")}") }
+    "$cmd$flags --limit $n"
+}
+priv fn listing_all(o: Options, c: Catalog) -> str needs { Host } {
+    let found: Vec<u64> = []
+    let total: u64 = 0
+    let limit = num(o,"limit",20)
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        if owner(c,i) != i || m.end < o.since || !in_scope(o,m) { continue }
+        if total < limit { found.push(i) }
+        total += 1
+    }
+    if o.machine {
+        let rows: Vec<str> = []
+        for i in found {
+            let m = c.entries[i]
+            let children: Vec<str> = []
+            for j in kids(c,m) { children.push(session_json(c,c.entries[j],false)) }
+            rows.push(obj([pair("session",session_json(c,m,false)),pair("children",arr(children))]))
+        }
+        return obj([pair("total",json(total)),pair("sessions",arr(rows))])
+    }
+    let out = ""
+    if total == 0 {
+        let place = if has(o,"all") { "" } else { " in ${tilde(o,o.base)}" }
+        return "no sessions$place\ntry: codeagentlog ls --near, codeagentlog ls --all, or codeagentlog tree\n"
+    }
+    let group = pick(opt(o,"group"),"agent")
+    let headings: Vec<str> = if group == "agent" { AGENTS.split(",") } else { [""] }
+    for name in headings {
+        let dirs: Vec<str> = []
+        let groups: Map<str,Vec<u64>> = Map.new()
+        for i in found {
+            let m = c.entries[i]
+            if !name.is_empty() && m.agent != name { continue }
+            let dir = folder(o,m)
+            if group == "none" { out.push("$dir\n${listing(o,c,m,"  ")}"); continue }
+            if !groups.contains(dir) { dirs.push(dir.clone()) }
+            let rows = groups.remove(dir) ?? []
+            rows.push(i)
+            let _ = groups.insert(dir.clone(),move rows)
+        }
+        if dirs.is_empty() { continue }
+        if !name.is_empty() { out.push("$name\n") }
+        let pad = if name.is_empty() { "" } else { "  " }
+        for dir in dirs {
+            out.push("$pad$dir\n")
+            let rows = groups.lookup(dir) ?? []
+            for i in rows { out.push(listing(o,c,c.entries[i],"$pad  ")) }
+        }
+    }
+    if total > limit { out.push("\n-- showing $limit of $total. more: ${more(o)}\n") }
+    move out
+}
+
+@derive(Copy, std.Json)
+priv struct Count { roots: u64 = 0, children: u64 = 0 }
+priv struct Folder {
+    path: str, last: i64 = 0, own_last: i64 = 0, own: Map<str,Count> = Map.new(), total: Map<str,Count> = Map.new(), children: Vec<u64> = []
+}
+priv struct Row { label: str, counts: Map<str,Count>, last: i64 }
+priv fn bump(mut map: Map<str,Count>, agent: str, children: u64) {
+    let n = map.remove(agent) ?? Count {}
+    n.roots += 1
+    n.children += children
+    let _ = map.insert(agent.clone(),move n)
+}
+priv fn rows(nodes: Vec<Folder>, i: u64, label: str, prefix: str, depth: u64, mut out: Vec<Row>) {
+    let node = nodes[i]
+    out.push(Row { label: label.clone(), counts: if depth==0 { node.total.clone() } else { node.own.clone() }, last: node.last })
+    if depth == 0 { return }
+    for j in 0..node.children.len() {
+        let last = j+1 == node.children.len()
+        let edge = if last { "└─ " } else { "├─ " }
+        let next = if last { "   " } else { "│  " }
+        let index = node.children[j]
+        let part = leaf(nodes[index].path)
+        while nodes[index].own.len()==0 && nodes[index].children.len()==1 {
+            index = nodes[index].children[0]
+            part.push("/${leaf(nodes[index].path)}")
+        }
+        if depth==1 && !nodes[index].children.is_empty() { part.push("/…") }
+        rows(nodes,index,"$prefix$edge$part","$prefix$next",depth-1,mut out)
+    }
+}
+priv fn spaces(n: u64) -> str { std.text.repeat(" ",n) }
+priv fn right(s: str, width: u64) -> str { "${spaces(sub(width,std.text.char_count(s)))}$s" }
+priv fn tree(o: Options, c: Catalog) -> str needs { Host } {
+    let nodes: Vec<Folder> = [Folder { path: o.base.clone() }]
+    let by_path: Map<str,u64> = Map.new()
+    let fold = has(o,"depth") && !o.machine
+    let _ = by_path.insert(o.base.clone(),0)
+    let outside: u64 = 0
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        let dir = primary(m)
+        if owner(c,i) != i || m.end < o.since || dir.is_empty() { continue }
+        if !under(dir,o.base) { outside += 1; continue }
+        let n = kids(c,m).len()
+        // Entries are newest first. Once a path exists each ancestor has its
+        // newest descendant timestamp; only depth-limited views need rollups.
+        if !fold {
+            if by_path.lookup(dir) is .Some(pos) {
+                if nodes[pos].own_last==0 { nodes[pos].own_last = m.end }
+                if nodes[pos].last==0 { nodes[pos].last = m.end }
+                bump(mut nodes[pos].own,m.agent,n)
+                continue
+            }
+        }
+        let index: u64 = 0
+        let path = o.base.clone()
+        for component in dir[o.base.len()..].clone().split("/") {
+            if component.is_empty() { continue }
+            path = std.path.join(path,component)
+            if !by_path.contains(path) {
+                let pos = nodes.len()
+                nodes[index].children.push(pos)
+                nodes.push(Folder { path: path.clone() })
+                let _ = by_path.insert(path.clone(),pos)
+            }
+            if fold { bump(mut nodes[index].total,m.agent,n) }
+            if nodes[index].last < m.end { nodes[index].last = m.end }
+            index = by_path.lookup(path) ?? 0
+        }
+        if nodes[index].last < m.end { nodes[index].last = m.end }
+        if nodes[index].own_last < m.end { nodes[index].own_last = m.end }
+        bump(mut nodes[index].own,m.agent,n)
+        if fold { bump(mut nodes[index].total,m.agent,n) }
+    }
+    if o.machine {
+        let folders: Vec<str> = []
+        for f in nodes {
+            if f.own.len() > 0 { folders.push(obj([pair("path",json(f.path)),pair("counts",json(f.own)),pair("last",timestamp_json(f.own_last))])) }
+        }
+        return obj([pair("root",json(o.base)),pair("outside_root",json(outside)),pair("folders",arr(folders))])
+    }
+    let lines: Vec<Row> = []
+    rows(nodes,0,tilde(o,o.base),"",num(o,"depth",1000),mut lines)
+    let width: u64 = 0
+    for row in lines { width = std.num.max(width,std.text.char_count(row.label)+2) }
+    let out = spaces(width)
+    for agent in o.agents { out.push(right(agent,8)) }
+    out.push("   last\n")
+    for row in lines {
+        out.push(row.label)
+        out.push(spaces(width-std.text.char_count(row.label)))
+        for agent in o.agents {
+            let cell = "·"
+            if row.counts.lookup(agent) is .Some(n) {
+                cell = "${n.roots}"
+                if n.children > 0 { cell.push("+${n.children}") }
+            }
+            out.push(right(cell,8))
+        }
+        out.push(right(if row.last==0 { "·" } else { age(row.last) },7))
+        out.push("\n")
+    }
+    if outside > 0 && o.args.is_empty() { out.push("\n-- $outside sessions outside ${tilde(o,o.base)}. see: codeagentlog tree /\n") }
+    out.push("-- counts are root sessions (+children). list one: codeagentlog ls <folder> --here\n")
+    move out
+}

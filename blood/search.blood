@@ -1,0 +1,263 @@
+namespace codeagentlog
+
+priv fn collect_text(v: std.json.Value, mut out: Vec<str>) {
+    if v.as_str() is .Some(s) { out.push(s.clone()); return }
+    if v.is_number() { out.push(json(v)); return }
+    for item in list(v) { collect_text(item,mut out) }
+    for k in keys(v) {
+        if !one_of(k,BOOKKEEPING) && !one_of(k,"data,encrypted_content,signature,thinkingSignature,textSignature,image_url") {
+            collect_text(field(v,k),mut out)
+        }
+    }
+}
+priv fn searchable(t: Turn, thoughts: bool) -> str {
+    let parts: Vec<str> = []
+    for b in t.blocks {
+        if (b.tag=="thinking") != thoughts || b.tag=="image" { continue }
+        if b.tag=="event" || b.tag=="tool_call" {
+            let items: Vec<str> = []
+            collect_text(b.data,mut items)
+            let label = if b.tag=="event" { b.text.clone() } else { b.name.clone() }
+            parts.push("$label ${std.text.join(items," ")}")
+        } else { parts.push(b.text.clone()) }
+    }
+    std.text.join(parts,"\n")
+}
+priv fn pattern(o: Options) -> str {
+    let pat = if has(o,"ignore-case") { "(?i)" } else { "" }
+    if has(o,"regex") { pat.push(arg(o)); return move pat }
+    for c in arg(o).chars() {
+        let ch = ""
+        std.text.push_char(mut ch,c)
+        if r#"\.^$|?*+()[]{}"#.contains(ch) { pat.push("\\") }
+        pat.push(ch)
+    }
+    move pat
+}
+priv fn flatten(s: str, edges: bool) -> str {
+    let core = std.text.join(std.text.split_whitespace(s)," ")
+    if !edges || core.is_empty() { return core.clone() }
+    let left = if std.text.trim_start(s).len() < s.len() { " " } else { "" }
+    let right_edge = if std.text.trim_end(s).len() < s.len() { " " } else { "" }
+    "$left$core$right_edge"
+}
+priv fn excerpt(text: str, hit: regex.Span, n: u64) -> Vec<str> {
+    let start = text.floor_char_boundary(hit.lo)
+    let end = text.floor_char_boundary(hit.hi)
+    let lo = start
+    let hi = end
+    let count: u64 = 0
+    while count<n && lo>0 { lo = text.floor_char_boundary(lo-1); count += 1 }
+    count = 0
+    while count<n && hi<text.len() {
+        hi += 1
+        while hi<text.len() && !text.is_char_boundary(hi) { hi += 1 }
+        count += 1
+    }
+    let a = if lo>0 { "…" } else { "" }
+    let z = if hi<text.len() { "…" } else { "" }
+    ["$a${flatten(text[lo..start],true)}",flatten(text[start..end],false),"${flatten(text[end..hi],true)}$z"]
+}
+@derive(std.Json)
+priv struct Hit { turn: u64, role: str, snippet: Vec<str>, more_in_turn: u64, reveal: Vec<str> }
+priv fn search_log(o: Options, re: regex.Matcher, s: Session) -> Vec<Hit> fails { Problem } {
+    let path = branches(s,"",false)?
+    let hits: Vec<Hit> = []
+    let n = num(o,"context",80)
+    for t in s.turns {
+        if !role_allowed(o,t) { continue }
+        let body = searchable(t,false)
+        let first = regex.find(re,body)
+        let flags: Vec<str> = []
+        let role = t.role.clone()
+        if first.is_none() {
+            body = searchable(t,true)
+            first = regex.find(re,body)
+            flags.push("--thinking")
+            role.push(" thinking")
+        }
+        let .Some(hit) = first else { continue }
+        if has(o,"db") { flags.push("--db") }
+        if t.aux { flags.push("--events") }
+        if !visible(path,t) { flags.push("--branch ${reveal_branch(path,t)}") }
+        let more_hits: u64 = 0
+        let pos = hit.hi
+        while pos < body.len() {
+            let .Some(next) = regex.find_at(re,body,pos) else { break }
+            if next.hi <= pos { pos += 1; while pos<body.len() && !body.is_char_boundary(pos) { pos += 1 }; continue }
+            more_hits += 1
+            pos = next.hi
+        }
+        hits.push(Hit { turn: t.idx, role: move role, snippet: excerpt(body,hit,n), more_in_turn: more_hits, reveal: move flags })
+    }
+    move hits
+}
+priv fn report_hits(o: Options, c: Catalog, m: Meta, hits: Vec<Hit>) -> str needs { Host } {
+    let id = uid(m)
+    let parent = if c.ids.contains(parent_uid(m)) { parent_uid(m) } else { "" }
+    let dir = if c.ids.lookup(parent) is .Some(j) { folder(o,c.entries[j]) } else { folder(o,m) }
+    let current = c.current == id || (!parent.is_empty() && c.current == parent)
+    if o.machine {
+        return obj([pair("id",json(id)),pair("cwd",json(dir)),pair("updated",json(iso(m.end))),pair("prompts",json(m.prompts)),
+            pair("records",json(m.count)),pair("child_of",nullable(parent)),pair("current",json(current)),pair("hits",json(hits))])
+    }
+    let out = "$id  $dir  ${day(m.end)}  ${m.prompts} prompts  ${m.count} records"
+    if !parent.is_empty() { out.push("  child of $parent") }
+    if current { out.push("  (current)") }
+    out.push("\n")
+    let order: Vec<u64> = []
+    for events in [false,true] {
+        for k in 0..hits.len() { if (hits[k].role=="event")==events { order.push(k) } }
+    }
+    let rest: Vec<str> = []
+    for k in 0..std.num.min(order.len(),20) {
+        let h = hits[order[k]]
+        if k>=5 { rest.push("${h.turn}"); continue }
+        out.push("  [${h.turn}] ${h.role}: ${std.text.join(h.snippet,"")}")
+        if h.more_in_turn>0 { out.push(" (+${h.more_in_turn} more)") }
+        out.push("\n")
+        if !h.reveal.is_empty() { out.push("      → codeagentlog show ${quote(id)} --turns ${h.turn} ${std.text.join(h.reveal," ")}\n") }
+    }
+    if hits.len()>20 { rest.push("…") }
+    if hits.len()>5 { out.push("  … +${hits.len()-5} more hits at [${std.text.join(rest,", ")}]\n") }
+    if hits[order[0]].reveal.is_empty() { out.push("  → codeagentlog show ${quote(id)} --turns ${hits[order[0]].turn}~5\n") }
+    out.push("\n")
+    move out
+}
+// Keep only hit summaries across files. A worker reuses its allocation, and
+// parses a candidate from the same bytes it just checked instead of reopening it.
+priv struct SearchJob { i: u64, path: str, agent: str, end: i64, raw_safe: bool }
+priv struct Matches { i: u64, hits: Vec<Hit> }
+priv fn contains_raw(bytes: [u8], re: regex.Matcher, needle: str, literal: bool) -> bool {
+    if literal { return std.bytes.find(bytes,0,bytes.len,needle)<bytes.len }
+    re.find_bytes_at(bytes,0).is_some()
+}
+// Large files are probed concurrently in bounded chunks, but parsed serially.
+// Keep the final N-1 bytes so a literal crossing a read boundary is not lost.
+priv fn probe_large(job: SearchJob, re: regex.Matcher, needle: str, literal: bool) -> bool needs { std.sys.Fs } {
+    if !job.raw_safe || needle.len()>262144 { return true }
+    let .Ok(fd) = (try std.sys.Fs.open(job.path,.Read)) else { return true }
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let .Ok(n) = (try std.sys.Fs.read_at(fd,pos,524288,mut chunk)) else { return true }
+        if n==0 { return false }
+        if contains_raw(chunk.view_of(),re,needle,literal) { return true }
+        pos += n
+        let keep = needle.len()-1
+        let offset = sub(chunk.len(),keep)
+        if offset>=keep {
+            chunk.copy_within(0,offset,keep)
+            chunk.truncate(keep)
+        }
+    }
+}
+priv fn search_batch(jobs: [SearchJob], o: Options, re: regex.Matcher, needle: str, fast: bool, literal: bool) -> Vec<Matches> needs { Dates, std.sys.Fs } {
+    let buf8 = std.bytes.Bytes.new()
+    let found: Vec<Matches> = []
+    for job in jobs {
+        buf8.clear()
+        if (try std.sys.Fs.read_into(job.path,mut buf8)).is_err() { continue }
+        let bytes = buf8.view_of()
+        if fast && job.raw_safe && !contains_raw(bytes,re,needle,literal) { continue }
+        let s = parse_bytes(job.agent,job.path,job.end,false,bytes)
+        let hits = search_log(o,re,s) ?? []
+        if !hits.is_empty() { found.push(Matches { i:job.i, hits:move hits }) }
+    }
+    move found
+}
+priv fn search_files(o: Options, c: Catalog, re: regex.Matcher) -> Vec<Matches> needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    let needle = arg(o)
+    let literal = !has(o,"regex") && !has(o,"ignore-case")
+    let fast = !has(o,"regex") && raw_word(needle)
+    let checks = probes(needle)
+    let jobs: Vec<SearchJob> = []
+    let large: Vec<SearchJob> = []
+    for i in 0..c.entries.len() {
+        let m = c.entries[i]
+        if m.end < o.since || !in_scope(o,c.entries[owner(c,i)]) { continue }
+        let raw_safe = m.raw_safe && (literal || m.ascii)
+        if fast && raw_safe && !possible(m.signature,checks) { continue }
+        let job = SearchJob { i, path:m.path.clone(), agent:m.agent.clone(), end:m.end, raw_safe }
+        if m.large { large.push(move job) } else { jobs.push(move job) }
+    }
+    if fast && !large.is_empty() {
+        let possible_hits = std.tasks.par_map_dynamic(large.view_of(),1) { job => probe_large(job,re,needle,literal) }
+        let candidates: Vec<SearchJob> = []
+        for i in 0..large.len() { if possible_hits[i] { candidates.push(large[i].clone()) } }
+        large = move candidates
+    }
+    if jobs.len()<8 {
+        jobs.append_move(move large)
+        jobs.sort_by { a,b => a.i.cmp(b.i) }
+        return search_batch(jobs.view_of(),o,re,needle,fast,literal)
+    }
+    let stride: u64 = if jobs.len() < 64 { 1 } else { 8 }
+    let starts: Vec<u64> = []
+    let offset: u64 = 0
+    while offset < jobs.len() { starts.push(offset); offset+=stride }
+    let batches = std.tasks.par_map_dynamic(starts.view_of(),1) { start =>
+        let end = std.num.min(jobs.len(),start+stride)
+        search_batch(jobs.view_of()[start..end],o,re,needle,fast,literal)
+    }
+    let out: Vec<Matches> = []
+    for batch in move batches { out.append_move(move batch) }
+    if !large.is_empty() {
+        // Avoid multiplying peak memory by core count on large transcripts.
+        let extra = search_batch(large.view_of(),o,re,needle,fast,literal)
+        out.append_move(move extra)
+        out.sort_by { a,b => a.i.cmp(b.i) }
+    }
+    move out
+}
+priv fn grep(o: Options, c: Catalog) -> str needs { Host, Dates, std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let .Ok(re) = (try regex.Matcher.compile(pattern(o),regex.CompileOptions {})) else { fail Problem { msg: "invalid or unsupported regular expression" } }
+    let needle = arg(o)
+    let limit = num(o,"limit",20)
+    let total: u64 = 0
+    let skipped: u64 = 0
+    let results: Vec<str> = []
+    if has(o,"session") {
+        // Explicit IDs are independent of the current working directory.
+        let m = resolve(o,c)?
+        let s = load(o,m)?
+        let hits = search_log(o,re,s)?
+        if !hits.is_empty() && s.meta.end>=o.since {
+            total = 1
+            if limit>0 { results.push(report_hits(o,c,s.meta,hits)) }
+        }
+    } else if has(o,"db") {
+        open_cursor(o.db)?
+        defer Host.close()
+        for i in 0..c.entries.len() {
+            let m = c.entries[i]
+            if !in_scope(o,c.entries[owner(c,i)]) { continue }
+            let .Ok(s) = (try cursor_session(m)) else { skipped+=1; continue }
+            if s.meta.end < o.since { continue }
+            let hits = search_log(o,re,s)?
+            if hits.is_empty() { continue }
+            total += 1
+            if total<=limit { results.push(report_hits(o,c,s.meta,hits)) }
+        }
+    } else {
+        let matches = search_files(o,c,re)
+        total = matches.len()
+        for i in 0..std.num.min(limit,total) {
+            let found = matches[i]
+            results.push(report_hits(o,c,c.entries[found.i],found.hits))
+        }
+    }
+    if o.machine {
+        let missed = if has(o,"db") { pair("skipped_sessions",json(skipped)) } else { "" }
+        return obj([pair("total_sessions",json(total)),pair("sessions",arr(results)),missed])
+    }
+    if total==0 {
+        results.push("no matches for ${json(needle)}\n")
+        if !has(o,"regex") && (needle.contains("|") || needle.contains(".*")) { results.push("Literal search. Add --regex for patterns.\n") }
+        if !has(o,"session") && !has(o,"all") { results.push("Searched under ${tilde(o,o.base)}. Use --all to include other projects.\n") }
+    }
+    if skipped>0 { results.push("-- $skipped sessions unavailable in Cursor's database\n") }
+    if total>limit { results.push("-- $limit of $total sessions shown. more: ${more(o)}\n") }
+    std.text.join(results,"")
+}
